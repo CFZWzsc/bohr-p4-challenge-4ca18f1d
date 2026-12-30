@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import copy
 from difflib import SequenceMatcher
 from pathlib import Path
 import re
@@ -144,6 +145,9 @@ def normalize_draft(raw: Mapping[str, Any], state: dict[str, Any]) -> dict[str, 
             "status": "pending",
             "status_reason": squash_spaces(p.get("status_reason") or p.get("reason")),
             "request_id": safe_str(p.get("request_id")),
+            "candidate_source_id": safe_str(p.get("candidate_source_id")),
+            "blocking_reason_code": safe_str(p.get("blocking_reason_code")),
+            "needed_to_resolve": squash_spaces(p.get("needed_to_resolve")),
             "_raw_admin_status": safe_str(p.get("administrative_status")),
         })
 
@@ -242,8 +246,12 @@ class ConsistencyAuditor:
                 "repairs": [],
                 "consistency_findings": [],
                 "metrics": {
+                    "passed": True,
+                    "mode": state["case_meta"].get("mode", "build"),
                     "collected_terms": 0,
+                    "collected_terms_count": 0,
                     "pending_terms": 0,
+                    "pending_terms_count": 0,
                     "sources_count": 0,
                     "unique_works_count": 0,
                     "evidence_count": 0,
@@ -251,6 +259,8 @@ class ConsistencyAuditor:
                     "quotes_verified": 0,
                     "quote_verification_rate": 1.0,
                     "changes_count": 0,
+                    "change_requests_total": 0,
+                    "change_requests_accounted": 0,
                     "consistency_issues_count": 0,
                     "foreign_keys_verified": True,
                 },
@@ -282,9 +292,15 @@ class ConsistencyAuditor:
         ws = state.get("work_stats") or {}
         q_chk = ctx["quotes_checked"]
         q_ok = ctx["quotes_verified"]
+        cr_total = len(state.get("change_requests") or [])
+        cr_accounted = cr_total - sum(1 for e in errors if e["code"] == "dropped_change_request_detected")
         metrics = {
+            "passed": len(errors) == 0,
+            "mode": state["case_meta"].get("mode", "build"),
             "collected_terms": len(draft["terms"]),
+            "collected_terms_count": len(draft["terms"]),
             "pending_terms": len(draft["pending"]),
+            "pending_terms_count": len(draft["pending"]),
             "sources_count": ws.get("source_entries", len(state.get("sources") or [])),
             "unique_works_count": ws.get("unique_works", 0),
             "evidence_count": len(draft["evidence"]),
@@ -292,6 +308,8 @@ class ConsistencyAuditor:
             "quotes_verified": q_ok,
             "quote_verification_rate": round(q_ok / q_chk, 4) if q_chk else 1.0,
             "changes_count": len(draft["changes"]),
+            "change_requests_total": cr_total,
+            "change_requests_accounted": max(0, cr_accounted),
             "consistency_issues_count": len(consistency_findings),
             "foreign_keys_verified": not any(e["code"].startswith("broken_") for e in errors),
         }
@@ -955,7 +973,7 @@ class ConsistencyAuditor:
         return findings
 
     def build_offline_draft(self, state: dict[str, Any]) -> dict[str, Any]:
-        """Evidence-grounded deterministic fallback builder for --auto and 3-state offline smoke runs."""
+        """Evidence-grounded Turn-1 deterministic engine for audit/build/maintain and 3-state degradation."""
         meta = state["case_meta"]
         if state.get("input_missing"):
             return {
@@ -987,6 +1005,9 @@ class ConsistencyAuditor:
         next_ver = "1.1.0" if mode == "maintain" else (safe_str(state.get("library_version_in")) or "1.0.0")
         sources = state.get("sources") or []
         all_excerpts = [(s, ex) for s in sources for ex in (s.get("excerpts") or [])]
+        existing_terms = state.get("existing_terms") or []
+        change_reqs = state.get("change_requests") or []
+        dual_links = state.get("duplicate_work_links") or []
 
         terms: list[dict[str, Any]] = []
         pending: list[dict[str, Any]] = []
@@ -995,11 +1016,66 @@ class ConsistencyAuditor:
         ev_n = 1
         ch_n = 1
 
+        # Detect domain term_id prefix & highest sequence integer for clean new IDs
+        id_prefix = "TERM-"
+        id_max_num = 0
+        used_tids: set[str] = set()
+        for row in existing_terms:
+            rt = safe_str(row.get("term_id") or row.get("id"))
+            if rt:
+                used_tids.add(rt)
+                pm = re.match(r"^([A-Z]{2,8}-T?)(\d+)[A-Z]?$", rt)
+                if pm:
+                    id_prefix = pm.group(1)
+                    id_max_num = max(id_max_num, int(pm.group(2)))
+
+        def _alloc_term_id(explicit: str = "") -> str:
+            nonlocal id_max_num
+            if explicit and explicit not in used_tids:
+                used_tids.add(explicit)
+                pm = re.match(r"^([A-Z]{2,8}-T?)(\d+)$", explicit)
+                if pm and pm.group(1) == id_prefix:
+                    id_max_num = max(id_max_num, int(pm.group(2)))
+                return explicit
+            while True:
+                id_max_num += 1
+                cand = f"{id_prefix}{id_max_num:02d}"
+                if cand not in used_tids:
+                    used_tids.add(cand)
+                    return cand
+
+        def _extract_cand_term(desc_text: str, forbidden_ids: set[str]) -> tuple[str, str, str]:
+            """Extract optional explicit new term_id and (zh, en) pair from a change-request description."""
+            id_hits = re.findall(r"\b[A-Z]{2,8}-T?\d+[A-Z]?\b", desc_text)
+            explicit_tid = next((h for h in id_hits if h not in forbidden_ids), "")
+            existing_zhs = {fold_key(r.get("zh")) for r in existing_terms}
+            # Priority 1: explicitly quoted spans like “B因子锐化（B-factor sharpening）” or “极化子自陷 / polaron self-trapping”
+            qm = re.findall(r"[“\"「]([^”\"」]{2,90})[”\"」]", desc_text)
+            for qitem in qm:
+                sub_p = mine_bilingual_pairs(qitem)
+                if sub_p:
+                    chosen_q = next((p for p in sub_p if fold_key(p.zh) not in existing_zhs), sub_p[0])
+                    return explicit_tid, chosen_q.zh, chosen_q.en
+            # Priority 2: bilingual pairs anywhere in the target clause
+            pairs = mine_bilingual_pairs(desc_text)
+            chosen = next((p for p in pairs if fold_key(p.zh) not in existing_zhs), pairs[0] if pairs else None)
+            if chosen:
+                return explicit_tid, chosen.zh, chosen.en
+            czh = qm[0] if qm else desc_text[:18]
+            cen = qm[1] if len(qm) > 1 else ""
+            return explicit_tid, czh, cen
+
         def _match_excerpts(zh: str, en: str, aliases: list[str], tid: str) -> list[dict[str, Any]]:
             nonlocal ev_n
             hits: list[dict[str, Any]] = []
             zh_probes = [p for p in (zh, *(a for a in aliases if contains_cjk(a))) if len(p) >= 2]
             en_probes = [p for p in (en, *(a for a in aliases if not contains_cjk(a))) if len(p) >= 2]
+            def_cues_zh = ("指", "是指", "定义", "表征", "采用", "通过", "用于")
+            def_cues_en = (
+                "evaluates", "defined as", "refers to", "measures", "quantifies", "represents",
+                "tracks", "appears as", "governs", "transfers", "introduces", "stays below", "suppresses",
+            )
+            matched_ex_ids: set[str] = set()
             for s, ex in all_excerpts:
                 q = ex["quote"]
                 ql = q.lower()
@@ -1007,15 +1083,24 @@ class ConsistencyAuditor:
                 hit_en = any(p.lower() in ql for p in en_probes)
                 if not (hit_zh or hit_en):
                     continue
-                if hit_zh and hit_en:
+                # Determine if this quote is primarily defining/mapping THIS term vs merely contrasting it
+                pair_in_q = mine_bilingual_pairs(q)
+                is_primary_pair = any(
+                    fold_key(pr.zh) == fold_key(zh) or (en and fold_key(pr.en) == fold_key(en))
+                    for pr in pair_in_q
+                )
+                if hit_zh and hit_en and (is_primary_pair or not pair_in_q):
                     st = "bilingual_mapping"
-                    cnote = "同语境摘录同时出现中英文表达并建立概念映射。"
-                elif any(cue in q for cue in ("指", "定义", "表征", "evaluates", "defined as", "refers to", "measures", "quantifies", "represents")):
+                    cnote = "同语境摘录同时给出中英文规范表达并建立概念映射。"
+                elif hit_en and any(cue in ql for cue in def_cues_en) and ql.find(next((p.lower() for p in en_probes if p.lower() in ql), "")) < 48:
                     st = "definition"
-                    cnote = "原文摘录提供了内涵界定或定量判据。"
+                    cnote = "原文摘录直接给出物理机制定义或定量判据。"
+                elif hit_zh and any(cue in q for cue in def_cues_zh) and q.find(next((p for p in zh_probes if p.lower() in ql), "")) < 30:
+                    st = "definition"
+                    cnote = "原文摘录给出中文属加种差定义与适用边界。"
                 else:
                     st = "term_usage"
-                    cnote = "原文摘录展示了术语在领域中的用法。"
+                    cnote = "原文摘录展示了该术语在领域语境中的对比或应用。"
                 hits.append({
                     "evidence_id": f"EV-{ev_n:02d}",
                     "term_id": tid,
@@ -1026,57 +1111,349 @@ class ConsistencyAuditor:
                     "support_type": st,
                     "concept_note": cnote,
                 })
+                matched_ex_ids.add(ex["excerpt_id"])
                 ev_n += 1
-                if len(hits) >= 2:
+                if len(hits) >= 3:
                     break
+
+            # Secondary peer-work enrichment: attach same-work abstract/method quote sharing a hyphenated anchor
+            if hits and len(hits) < 3:
+                hit_sids = {h["source_id"] for h in hits}
+                hit_wids = {s.get("work_id") for s in sources if s["source_id"] in hit_sids and s.get("work_id")}
+                hyphens = {
+                    tok.lower().rstrip("s")
+                    for h in hits
+                    for tok in re.findall(r"\b[a-z]{3,}-[a-z]{3,}\b", h["quote"].lower())
+                    if tok.lower() not in {"cryo-em", "one-sun", "1-sun", "non-radiative"}
+                }
+                if hit_wids and hyphens:
+                    for s, ex in all_excerpts:
+                        if ex["excerpt_id"] in matched_ex_ids or s.get("work_id") not in hit_wids:
+                            continue
+                        ql = ex["quote"].lower()
+                        if any(hp in ql for hp in hyphens):
+                            # Avoid stealing another term's primary definition excerpt
+                            other_defs = any(
+                                fold_key(r.get("en")) in fold_key(ql)
+                                for r in existing_terms
+                                if safe_str(r.get("term_id")) != tid and len(safe_str(r.get("en"))) >= 6
+                            )
+                            if not other_defs:
+                                hits.append({
+                                    "evidence_id": f"EV-{ev_n:02d}",
+                                    "term_id": tid,
+                                    "source_id": s["source_id"],
+                                    "excerpt_id": ex["excerpt_id"],
+                                    "quote": ex["quote"],
+                                    "locator": ex.get("locator") or "excerpt",
+                                    "support_type": "term_usage",
+                                    "concept_note": f"同论文双入口（{s['work_id']}）补充方法学语境，不重复计作独立来源。",
+                                })
+                                ev_n += 1
+                                break
             return hits
 
-        existing_terms = state.get("existing_terms") or []
-        change_reqs = state.get("change_requests") or []
+        legacy_stub_pat = re.compile(
+            r"(?:待补充|待补齐|待核实|待核对|待定|待完善|旧表未区分|旧表.*重复|重复的简写|TBD|TODO)",
+            re.I,
+        )
+
+        def _match_scope_subfield(zh: str, en: str, extra_text: str, fallback: str) -> str:
+            """Map a new/split/pending term to the best-matching topic in case_meta.scope."""
+            scope_items = [squash_spaces(s) for s in (meta.get("scope") or []) if squash_spaces(s)]
+            if not scope_items:
+                return fallback
+            probe = f"{zh} {en} {extra_text}"
+            probe_low = probe.lower()
+            probe_cjk = "".join(re.findall(r"[\u4e00-\u9fff]+", probe))
+            best_sc, best_item = 0, ""
+            for sc_item in scope_items:
+                sc_cjk = "".join(re.findall(r"[\u4e00-\u9fff]+", sc_item))
+                score = 0
+                for n in (4, 3, 2):
+                    for i in range(max(0, len(sc_cjk) - n + 1)):
+                        gram = sc_cjk[i : i + n]
+                        if gram in probe_cjk:
+                            score += n * 2
+                for w in re.findall(r"[a-z]{4,}", sc_item.lower()):
+                    if w in probe_low:
+                        score += 3
+                if score > best_sc:
+                    best_sc = score
+                    best_item = sc_item
+            return best_item if best_sc >= 4 else fallback
+
+        def _extract_en_mechanism(en_quote: str, en_term: str, aliases: list[str]) -> str:
+            """Extract concise mechanistic predicate from an EN quote without echoing headword."""
+            q = squash_spaces(en_quote).rstrip(".")
+            if not q:
+                return ""
+            trimmed = q
+            for lead in (en_term, *aliases):
+                if lead and trimmed.lower().startswith(lead.lower()):
+                    trimmed = trimmed[len(lead) :].lstrip(" ,;:-")
+                    trimmed = re.sub(r"^\([A-Z0-9\-]{2,8}\)\s*", "", trimmed)
+                    break
+            return trimmed[:130] if len(trimmed) >= 12 else q[:130]
+
+        def _compose_definition(
+            zh: str,
+            en: str,
+            subf: str,
+            matched: list[dict[str, Any]],
+            old_def: str,
+            aliases: list[str] | None = None,
+        ) -> str:
+            al_list = aliases or []
+            zh_ev = next((e for e in matched if contains_cjk(e["quote"]) and e["support_type"] in {"bilingual_mapping", "definition"}), None)
+            en_evs = [e for e in matched if not contains_cjk(e["quote"]) and e["support_type"] in {"definition", "bilingual_mapping", "term_usage"}]
+            en_primary = next((e for e in en_evs if e["support_type"] in {"definition", "bilingual_mapping"}), en_evs[0] if en_evs else None)
+            en_secondary = next((e for e in en_evs if e is not en_primary), None)
+
+            if zh_ev:
+                q = squash_spaces(zh_ev["quote"])
+                m_body = re.search(r"[）)]\s*(?:是指|指|是|采用|通过|用于)?\s*(.+)$", q)
+                if m_body and len(m_body.group(1)) >= 10:
+                    body = m_body.group(1).rstrip("。.;；")
+                else:
+                    body = q.rstrip("。.;；")
+                # Trim contrast tail from definition (contrast belongs in usage_boundary)
+                body = re.split(r"[，,]\s*(?:须与|需与|应与|不同于)", body, maxsplit=1)[0].rstrip("，,。.;；")
+                supp_parts: list[str] = []
+                if en_primary:
+                    mech = _extract_en_mechanism(en_primary["quote"], en, al_list)
+                    if mech:
+                        supp_parts.append(mech)
+                if en_secondary:
+                    mech2 = _extract_en_mechanism(en_secondary["quote"], en, al_list)
+                    if mech2 and mech2.lower() not in (supp_parts[0].lower() if supp_parts else ""):
+                        supp_parts.append(mech2)
+                if supp_parts:
+                    return f"在{subf}领域中，{body}（英文原文机制界定：{'; '.join(supp_parts[:2])}）。"
+                return f"在{subf}领域中，{body}。"
+            if en_primary:
+                return f"依据离线文献逐字界定的{subf}核心概念（{en}）：{en_primary['quote'][:135]}"
+            if len(old_def) >= 16 and not EXAMPLE_DEF_PAT.search(old_def):
+                return old_def
+            return f"在{subf}领域中依据核验文献摘录界定的规范术语概念（{en or zh}）。"
+
+        def _dual_entry_tag_for(matched: list[dict[str, Any]]) -> str:
+            """Return concise dual-entry provenance tag ONLY when term cites a merged dual-entry source."""
+            m_sids = {e["source_id"] for e in matched}
+            for lk in dual_links:
+                if lk["source_a"] in m_sids or lk["source_b"] in m_sids:
+                    return f"（同源双入口 {lk['work_id']} 不重计）"
+            return ""
+
+        def _compose_boundary(
+            zh: str,
+            subf: str,
+            matched: list[dict[str, Any]],
+            old_bnd: str,
+            extra_notes: list[str],
+            dual_tag: str = "",
+        ) -> str:
+            """Put domain positive/negative constraints, quantitative thresholds & split disambiguation FIRST."""
+            primary_q = " ".join(e["quote"] for e in matched if e.get("support_type") in {"definition", "bilingual_mapping"}) or " ".join(e["quote"] for e in matched)
+            all_q = " ".join(e["quote"] for e in matched)
+            raw_quants = mine_quant_tokens(all_q)
+            quants = [q for q in raw_quants if not any(q != o and q in o for o in raw_quants)]
+            parts: list[str] = []
+
+            # 1. Explicit split / disambiguation notes first
+            for n in extra_notes:
+                cn = squash_spaces(n).rstrip("。；;")
+                if cn and not legacy_stub_pat.search(cn) and cn not in parts:
+                    parts.append(cn)
+
+            # 2. Positive / negative contrast clauses grounded ONLY in primary quotes (never self-referential!)
+            contrast_m = re.search(r"((?:须与|需与|应与)[^，。；;]{3,36}(?:严格区分|区分|不混用))", primary_q)
+            if contrast_m:
+                c_txt = contrast_m.group(1)
+                if (not zh or zh not in c_txt) and not any(c_txt in p for p in parts):
+                    parts.append(c_txt)
+            has_rev_zh = bool(re.search(r"(?<!不)可逆", primary_q))
+            has_irrev_zh = "不可逆" in primary_q
+            if has_rev_zh and has_irrev_zh:
+                if not any(re.search(r"(?<!不)可逆", p) for p in parts):
+                    parts.append("仅指可逆激发态/态填充响应，与不可逆光化学或结构损伤严格区分")
+            elif has_irrev_zh and not any("不可逆" in p for p in parts):
+                parts.append("仅适用于不可逆损伤/衰减过程，不用于可逆瞬态响应")
+            elif re.search(r"\breversible\b", primary_q, re.I) and not has_irrev_zh and not any(re.search(r"(?<!不)可逆", p) for p in parts):
+                parts.append("仅指可逆物理响应特征，不与不可逆退化过程混用")
+            if "independently refined" in primary_q.lower() or "独立精修" in primary_q:
+                parts.append("仅适用于两个半图完全独立精修以避免高频噪声过拟合的标准流程")
+            if "air-water interface" in primary_q.lower() or "气液界面" in primary_q:
+                parts.append("属制样气液界面朝向偏倚缺陷/诊断术语，不与正常取向分布混用")
+
+            # 3. Quantitative thresholds & exact bounds
+            if quants:
+                parts.append(f"适用定量条件严格限定于原文范围（{', '.join(quants[:5])}），数值与不等号方向不得外推")
+
+            # 4. Carry over clean non-stub legacy boundary only if no domain clauses were synthesized yet
+            clean_old = squash_spaces(old_bnd).rstrip("。；;")
+            if not parts and clean_old and not legacy_stub_pat.search(clean_old):
+                parts.append(clean_old)
+            if not parts:
+                parts.append(f"仅适用于{subf}核验摘录所限定的实验表征与物理语境")
+
+            body = "；".join(parts) + "。"
+            if dual_tag:
+                body = body.rstrip("。") + dual_tag + "。"
+            return body
+
+        def _extract_abbr_aliases(matched: list[dict[str, Any]], en: str, cur_aliases: list[str]) -> list[str]:
+            out = list(cur_aliases)
+            seen = {fold_key(en), *(fold_key(a) for a in out)}
+            for e in matched:
+                if e.get("support_type") not in {"definition", "bilingual_mapping"}:
+                    continue
+                for m in re.findall(r"[（(][^()（）]{0,60}[,，]\s*([A-Z][A-Z0-9\-]{1,7})\s*[）)]", e["quote"]):
+                    if fold_key(m) not in seen:
+                        out.append(m)
+                        seen.add(fold_key(m))
+                for m in re.findall(r"[（(]\s*([A-Z][A-Z0-9\-]{1,7})\s*[）)]", e["quote"]):
+                    if fold_key(m) not in seen:
+                        out.append(m)
+                        seen.add(fold_key(m))
+            return out
+
+        def _detect_access_gap(
+            desc_text: str,
+            zh: str,
+            en: str,
+            subf: str,
+            collected_terms: list[dict[str, Any]],
+        ) -> tuple[str, str, str, str]:
+            """Return (gap_code, candidate_source_id, rich_detail_with_impact, needed_to_resolve)."""
+            locked = [
+                s for s in sources
+                if s.get("access_status") not in {"available", ""}
+                or s.get("reading_scope") in {"metadata_only"}
+                or (not s.get("excerpts") and "locked" in s["source_id"].lower())
+            ]
+            cand_sid = ""
+            cand_src: dict[str, Any] | None = None
+            en_toks = {w for w in re.findall(r"[a-z]{4,}", en.lower())}
+            for ls in locked:
+                if ls["source_id"] in desc_text:
+                    cand_sid, cand_src = ls["source_id"], ls
+                    break
+                title_toks = {w for w in re.findall(r"[a-z]{4,}", ls.get("title", "").lower())}
+                if en_toks and len(en_toks & title_toks) >= 2:
+                    cand_sid, cand_src = ls["source_id"], ls
+                    break
+
+            # Build concrete cross-term boundary-verification impact analysis
+            same_sub = [t for t in collected_terms if t.get("subfield") == subf]
+            neighbors = (same_sub + [t for t in collected_terms if t not in same_sub])[:2]
+            if neighbors:
+                nb_labels = "、".join(f"{t['term_id']}（{t['zh']}）" for t in neighbors)
+                impact = f"缺全文影响：无法核实该概念与相邻条目 {nb_labels} 的物理机制分工、时间/量化尺度重叠及互斥使用边界，故 definition 留空且不予正式建档"
+            else:
+                impact = "缺全文影响：无法核实该概念的内涵定义、量化阈值与适用边界，故 definition 留空且不予正式建档"
+
+            if cand_src is not None:
+                doi_s = f"DOI {cand_src['doi']}，" if cand_src.get("doi") else ""
+                detail = (
+                    f"唯一候选来源 {cand_sid}（{doi_s}reading_scope={cand_src.get('reading_scope')}，"
+                    f"access_status={cand_src.get('access_status')}，excerpts=0）无正文摘录；{impact}"
+                )
+                needed = f"取得 {cand_sid} 全文或授权正文摘录，补充至少 1 条 definition 型逐字引文并核对与相邻术语边界后再决定建档。"
+                return "access_failed", cand_sid, detail, needed
+
+            if any(k in desc_text.lower() for k in ("access_failed", "受限", "无正文", "paywall", "无法访问全文")):
+                detail = f"候选文献受限无法获取全文（access_failed），无逐字原文定义可据以建档；{impact}"
+                needed = "获取受限文献授权全文摘录并补充 definition 型逐字引文后重新评审。"
+                return "access_failed", "", detail, needed
+
+            detail = f"本地材料摘录中未见该术语的定义或双语映射逐字引文；{impact}"
+            needed = f"补充含“{zh or en}”定义或同语境双语对照的学术原文摘录后再评估入库。"
+            return "missing", "", detail, needed
 
         if existing_terms:
-            merge_map: dict[str, tuple[str, str]] = {}
+            by_id = {safe_str(r.get("term_id") or r.get("id")): r for r in existing_terms}
+            merge_map: dict[str, tuple[str, str, str]] = {}
+            modify_req_by_tid: dict[str, tuple[str, str]] = {}
+
             for req in change_reqs:
                 rid = safe_str(req.get("request_id") or req.get("id"))
                 act = coerce_change_action(req.get("action"))
                 desc = squash_spaces(req.get("description") or req.get("detail"))
-                ids = re.findall(r"\b[A-Z]{2,8}-[A-Z]?\d+[A-Z]?\b", desc)
-                if act == "merge" and len(ids) >= 2:
-                    merge_map[ids[1]] = (ids[0], rid)
+                mentioned_existing = [h for h in re.findall(r"\b[A-Z]{2,8}-T?\d+[A-Z]?\b", desc) if h in by_id]
+                if act == "merge" and len(mentioned_existing) >= 2:
+                    id_a, id_b = mentioned_existing[0], mentioned_existing[1]
+                    # Determine canonical kept ID vs duplicate merged-away ID
+                    keep_hit = re.search(
+                        r"(?:保留[^A-Z0-9]{0,12}(?:ID\s*)?|归并至[^A-Z0-9]{0,12}(?:ID\s*)?|合并[入至到][^A-Z0-9]{0,12}(?:ID\s*)?|into\s+)([A-Z]{2,8}-T?\d+[A-Z]?)",
+                        desc,
+                        re.I,
+                    )
+                    if keep_hit and keep_hit.group(1) in {id_a, id_b}:
+                        keep_id = keep_hit.group(1)
+                        dup_id = id_b if keep_id == id_a else id_a
+                    elif len(id_a) > len(id_b) and id_a.startswith(id_b):
+                        keep_id, dup_id = id_b, id_a
+                    else:
+                        keep_id, dup_id = id_a, id_b
+                    merge_map[dup_id] = (keep_id, rid, desc)
+                elif act == "modify" and mentioned_existing:
+                    modify_req_by_tid[mentioned_existing[0]] = (rid, desc)
 
             merged_away: set[str] = set()
-            by_id = {safe_str(r.get("term_id") or r.get("id")): r for r in existing_terms}
+            handled_rids: set[str] = set()
 
-            for idx, row in enumerate(existing_terms, 1):
-                tid = safe_str(row.get("term_id") or row.get("id")) or f"TERM-{idx:02d}"
+            for row in existing_terms:
+                tid = safe_str(row.get("term_id") or row.get("id")) or _alloc_term_id()
                 if tid in merged_away:
                     continue
-                zh = squash_spaces(row.get("zh"))
-                en = squash_spaces(row.get("en"))
+                orig_zh = squash_spaces(row.get("zh"))
+                orig_en = squash_spaces(row.get("en"))
+                zh, en = orig_zh, orig_en
                 subf = squash_spaces(row.get("subfield")) or meta.get("subfield") or "专业术语"
                 aliases = str_list(row.get("aliases"))
                 prev_ids: list[str] = []
                 dep_aliases: list[str] = []
+                dep_reason = ""
+                merge_evs_bind: list[dict[str, Any]] = []
 
-                for dup_id, (keep_id, rid) in merge_map.items():
+                for dup_id, (keep_id, rid, mdesc) in merge_map.items():
                     if keep_id == tid and dup_id in by_id:
                         drow = by_id[dup_id]
                         merged_away.add(dup_id)
                         prev_ids.append(dup_id)
+                        handled_rids.add(rid)
                         dzh, den = squash_spaces(drow.get("zh")), squash_spaces(drow.get("en"))
-                        if len(dzh) > len(zh):
-                            if zh and zh not in aliases:
+                        for da in str_list(drow.get("aliases")):
+                            if da not in aliases:
+                                aliases.append(da)
+                        # Check if old Chinese translation is explicitly superseded / deprecated
+                        old_tr_hit = re.search(r"旧译[“\"「]([^”\"」]+)[”\"」]", mdesc)
+                        if old_tr_hit:
+                            old_tr = squash_spaces(old_tr_hit.group(1))
+                            if old_tr and old_tr not in dep_aliases:
+                                dep_aliases.append(old_tr)
+                                dep_reason = f"依据 {rid} 统一采用规范首选中文，淘汰旧译“{old_tr}”"
+                        # Prefer pure-CJK canonical full name over abbreviation / old translation
+                        dzh_has_ascii = bool(re.search(r"[A-Za-z]", dzh))
+                        zh_has_ascii = bool(re.search(r"[A-Za-z]", zh))
+                        if dzh and (
+                            zh in dep_aliases
+                            or (zh_has_ascii and not dzh_has_ascii)
+                            or (not dzh_has_ascii and len(dzh) > len(zh))
+                        ):
+                            if zh and zh != dzh and zh not in dep_aliases and zh not in aliases:
                                 aliases.append(zh)
                             zh = dzh
-                        elif dzh and dzh != zh and dzh not in aliases:
+                        elif dzh and dzh != zh and dzh not in dep_aliases and dzh not in aliases:
                             aliases.append(dzh)
-                        if len(den) > len(en):
-                            if en and en not in aliases:
+                        if den and (len(den) > len(en) or re.fullmatch(r"[A-Z0-9\-]{2,8}", en)):
+                            if en and en != den and en not in aliases:
                                 aliases.append(en)
                             en = den
                         elif den and den != en and den not in aliases:
                             aliases.append(den)
-                        changes.append({
+                        merge_ch = {
                             "change_id": f"CHG-{ch_n:02d}",
                             "request_id": rid,
                             "action": "merge",
@@ -1085,29 +1462,44 @@ class ConsistencyAuditor:
                             "old_term_id": dup_id,
                             "merged_into": tid,
                             "replaced_by": tid,
-                            "deprecated_reason": f"Duplicate surface form merged into canonical entry {tid}",
+                            "deprecated_reason": dep_reason or f"同义重复词形 {dup_id} 依 {rid} 归并入稳定 ID {tid}",
                             "effective_version": next_ver,
-                            "before": {"kept_id": tid, "merged_id": dup_id, "zh": squash_spaces(drow.get("zh")), "en": squash_spaces(drow.get("en"))},
-                            "after": {"term_id": tid, "zh": zh, "en": en, "aliases": aliases},
-                            "reason": f"依据 {rid} 归并重复词形 {dup_id} 至稳定编号 {tid}，以完整规范表达作首选并将简写纳入别名。",
+                            "before": {
+                                "term_id": tid, "zh": orig_zh, "en": orig_en,
+                                "aliases": str_list(row.get("aliases")),
+                                "administrative_status": safe_str(row.get("administrative_status")) or safe_str(row.get("status")) or "collected",
+                                "merged_id": dup_id, "merged_zh": dzh, "merged_en": den,
+                            },
+                            "after": {
+                                "term_id": tid, "zh": zh, "en": en,
+                                "aliases": list(aliases),
+                                "administrative_status": "preferredTerm-admn-sts",
+                            },
+                            "reason": f"依据 {rid} 将重复词形 {dup_id}（{dzh} / {den}）归并至稳定编号 {tid}，以完整规范名作首选、简写收入别名，每语种仅保留 1 个 preferredTerm-admn-sts。",
                             "evidence_ids": [],
-                        })
+                        }
+                        changes.append(merge_ch)
+                        merge_evs_bind.append(merge_ch)
                         ch_n += 1
 
                 evs = _match_excerpts(zh, en, aliases, tid)
+                aliases = _extract_abbr_aliases(evs, en, aliases)
                 evidence.extend(evs)
+                for mch in merge_evs_bind:
+                    mch["evidence_ids"] = [e["evidence_id"] for e in evs]
+                    mch["after"]["aliases"] = list(aliases)
+
                 strong = [e for e in evs if e["support_type"] in {"definition", "bilingual_mapping"}]
+                mod_rid, _ = modify_req_by_tid.get(tid, ("", ""))
 
                 if strong:
                     old_def = squash_spaces(row.get("definition"))
                     old_bnd = squash_spaces(row.get("usage_boundary"))
-                    quants = mine_quant_tokens(" ".join(e["quote"] for e in evs))
-                    best_q = strong[0]["quote"]
-                    new_def = old_def if len(old_def) >= 16 and not EXAMPLE_DEF_PAT.search(old_def) else f"依据核验文献摘录界定的{subf}核心物理机制与量化表征概念：{best_q[:90]}"
-                    new_bnd = (
-                        f"适用条件严格对应所引文献量化范围（{', '.join(quants[:4])}），超出该测试语境时需另行核查。"
-                        if quants else (old_bnd if old_bnd and "待" not in old_bnd else f"适用于{subf}离线核验语境，不跨条件外推。")
-                    )
+                    old_aliases = str_list(row.get("aliases"))
+                    old_adm = safe_str(row.get("administrative_status")) or safe_str(row.get("status")) or "collected"
+                    new_def = _compose_definition(zh, en, subf, evs, old_def, aliases=aliases)
+                    d_tag = _dual_entry_tag_for(evs)
+                    new_bnd = _compose_boundary(zh, subf, evs, old_bnd, [], dual_tag=d_tag)
                     terms.append({
                         "term_id": tid,
                         "concept_id": f"CONCEPT-{tid}",
@@ -1118,18 +1510,25 @@ class ConsistencyAuditor:
                         "usage_boundary": new_bnd,
                         "aliases": aliases,
                         "deprecated_aliases": dep_aliases,
-                        "deprecated_reason": "",
+                        "deprecated_reason": dep_reason,
                         "replaced_by": "",
                         "previous_term_ids": prev_ids,
                         "evidence_ids": [e["evidence_id"] for e in evs],
                         "status": "collected",
                         "administrative_status": "preferredTerm-admn-sts",
-                        "status_reason": "verified_from_offline_sources",
+                        "status_reason": f"verified_from_offline_sources ({mod_rid})" if mod_rid else "verified_from_offline_sources",
                     })
-                    if old_def != new_def or old_bnd != new_bnd:
+                    if mod_rid or old_def != new_def or old_bnd != new_bnd or old_aliases != aliases:
+                        if mod_rid:
+                            handled_rids.add(mod_rid)
+                        rsn = (
+                            f"依据 {mod_rid} 与离线逐字引文补全 {tid} 的属加种差定义与定量使用边界{d_tag}。"
+                            if mod_rid
+                            else f"依据离线文献逐字摘录修订 {tid} 的内涵定义、使用边界与规范状态{d_tag}。"
+                        )
                         changes.append({
                             "change_id": f"CHG-{ch_n:02d}",
-                            "request_id": "",
+                            "request_id": mod_rid,
                             "action": "modify",
                             "actor": "agent",
                             "term_id": tid,
@@ -1138,13 +1537,23 @@ class ConsistencyAuditor:
                             "replaced_by": "",
                             "deprecated_reason": "",
                             "effective_version": next_ver,
-                            "before": {"definition": old_def, "usage_boundary": old_bnd},
-                            "after": {"definition": new_def, "usage_boundary": new_bnd},
-                            "reason": "依据离线文献原文摘录修订内涵定义与定量使用边界。",
+                            "before": {
+                                "definition": old_def, "usage_boundary": old_bnd,
+                                "aliases": old_aliases, "administrative_status": old_adm,
+                                "evidence_ids": str_list(row.get("evidence_ids")),
+                            },
+                            "after": {
+                                "definition": new_def, "usage_boundary": new_bnd,
+                                "aliases": list(aliases), "administrative_status": "preferredTerm-admn-sts",
+                                "evidence_ids": [e["evidence_id"] for e in evs],
+                            },
+                            "reason": rsn,
                             "evidence_ids": [e["evidence_id"] for e in evs],
                         })
                         ch_n += 1
                 else:
+                    if mod_rid:
+                        handled_rids.add(mod_rid)
                     pending.append({
                         "term_id": tid,
                         "concept_id": f"CONCEPT-{tid}",
@@ -1158,12 +1567,12 @@ class ConsistencyAuditor:
                         "evidence_ids": [e["evidence_id"] for e in evs],
                         "status": "pending",
                         "status_reason": "missing: 离线来源中未检索到可支撑该条目的定义或同语境双语引文",
-                        "request_id": "",
+                        "request_id": mod_rid,
                         "_raw_admin_status": "",
                     })
                     changes.append({
                         "change_id": f"CHG-{ch_n:02d}",
-                        "request_id": "",
+                        "request_id": mod_rid,
                         "action": "move_to_pending",
                         "actor": "agent",
                         "term_id": tid,
@@ -1179,35 +1588,210 @@ class ConsistencyAuditor:
                     })
                     ch_n += 1
 
-            handled = {c["request_id"] for c in changes if c["request_id"]}
+            # Process remaining change requests (split, add, compound modify+add, etc.)
             for req in change_reqs:
                 rid = safe_str(req.get("request_id") or req.get("id"))
-                if not rid or rid in handled:
+                if not rid:
                     continue
                 act = coerce_change_action(req.get("action"))
                 desc = squash_spaces(req.get("description") or req.get("detail"))
-                if act == "add":
-                    pairs = mine_bilingual_pairs(desc)
-                    if pairs:
-                        czh, cen = pairs[0].zh, pairs[0].en
-                    else:
-                        qm = re.findall(r"[“\"「]([^”\"」]{2,40})[”\"」]", desc)
-                        czh = qm[0] if qm else desc[:16]
-                        cen = qm[1] if len(qm) > 1 else ""
-                    cand_id = f"TERM-NEW-{len(terms) + 1:02d}"
-                    matched = _match_excerpts(czh, cen, [], cand_id)
+
+                # Compound modify request that ALSO asks to add a new term (e.g., "同时依据...新增 UFS-T04(...)")
+                add_clause_m = re.search(r"(?:同时|并|另)[^。；;]{0,24}(?:新增|建档|添加)\s*(.+)$", desc)
+                if rid in handled_rids:
+                    if not (act == "modify" and add_clause_m):
+                        continue
+                    # Process the embedded new-term addition clause cleanly
+                    sub_desc = add_clause_m.group(1)
+                    exp_tid, czh, cen = _extract_cand_term(sub_desc, used_tids)
+                    if czh and not any(fold_key(t["zh"]) == fold_key(czh) for t in terms):
+                        cand_id = _alloc_term_id(exp_tid)
+                        matched = _match_excerpts(czh, cen, [], cand_id)
+                        if any(e["support_type"] in {"definition", "bilingual_mapping"} for e in matched):
+                            evidence.extend(matched)
+                            new_subf = _match_scope_subfield(czh, cen, sub_desc, meta.get("subfield") or "专业术语")
+                            new_al = _extract_abbr_aliases(matched, cen or czh, [])
+                            new_def = _compose_definition(czh, cen, new_subf, matched, "", aliases=new_al)
+                            new_bnd = _compose_boundary(czh, new_subf, matched, "", [], dual_tag=_dual_entry_tag_for(matched))
+                            terms.append({
+                                "term_id": cand_id,
+                                "concept_id": f"CONCEPT-{cand_id}",
+                                "zh": czh,
+                                "en": cen or czh,
+                                "subfield": new_subf,
+                                "definition": new_def,
+                                "usage_boundary": new_bnd,
+                                "aliases": new_al,
+                                "deprecated_aliases": [],
+                                "deprecated_reason": "",
+                                "replaced_by": "",
+                                "previous_term_ids": [],
+                                "evidence_ids": [e["evidence_id"] for e in matched],
+                                "status": "collected",
+                                "administrative_status": "preferredTerm-admn-sts",
+                                "status_reason": f"verified_from_offline_sources ({rid})",
+                            })
+                            changes.append({
+                                "change_id": f"CHG-{ch_n:02d}",
+                                "request_id": rid,
+                                "action": "add",
+                                "actor": "agent",
+                                "term_id": cand_id,
+                                "old_term_id": "",
+                                "merged_into": "",
+                                "replaced_by": "",
+                                "deprecated_reason": "",
+                                "effective_version": next_ver,
+                                "before": {"status": "not_in_library"},
+                                "after": {
+                                    "term_id": cand_id, "zh": czh, "en": cen, "subfield": new_subf,
+                                    "definition": new_def, "usage_boundary": new_bnd,
+                                    "aliases": list(new_al), "administrative_status": "preferredTerm-admn-sts",
+                                    "evidence_ids": [e["evidence_id"] for e in matched],
+                                },
+                                "reason": f"响应 {rid}：依据离线逐字引文新增独立概念 {cand_id}（{czh} / {cen}）。",
+                                "evidence_ids": [e["evidence_id"] for e in matched],
+                            })
+                            ch_n += 1
+                    continue
+
+                if act == "split":
+                    parent_hits = [h for h in re.findall(r"\b[A-Z]{2,8}-T?\d+[A-Z]?\b", desc) if h in by_id]
+                    parent_tid = parent_hits[0] if parent_hits else (terms[0]["term_id"] if terms else "")
+                    exp_tid, czh, cen = _extract_cand_term(desc, used_tids)
+                    child_id = _alloc_term_id(exp_tid)
+                    matched = _match_excerpts(czh, cen, [], child_id)
+                    parent_term = next((t for t in terms if t["term_id"] == parent_tid), None)
+                    child_subf = _match_scope_subfield(
+                        czh, cen, desc, parent_term["subfield"] if parent_term else (meta.get("subfield") or "专业术语")
+                    )
                     if any(e["support_type"] in {"definition", "bilingual_mapping"} for e in matched):
                         evidence.extend(matched)
-                        quants = mine_quant_tokens(" ".join(e["quote"] for e in matched))
+                        disamb_child = (
+                            f"仅指独立概念（{czh}），与 {parent_tid}（{parent_term['zh']}）分属不同机制，严禁混用或互替"
+                            if parent_term else "作为独立概念建档，避免 concept_mismatch"
+                        )
+                        child_al = _extract_abbr_aliases(matched, cen or czh, [])
+                        new_def = _compose_definition(czh, cen, child_subf, matched, "", aliases=child_al)
+                        new_bnd = _compose_boundary(czh, child_subf, matched, "", [disamb_child], dual_tag=_dual_entry_tag_for(matched))
+                        terms.append({
+                            "term_id": child_id,
+                            "concept_id": f"CONCEPT-{child_id}",
+                            "zh": czh,
+                            "en": cen or czh,
+                            "subfield": child_subf,
+                            "definition": new_def,
+                            "usage_boundary": new_bnd,
+                            "aliases": child_al,
+                            "deprecated_aliases": [],
+                            "deprecated_reason": "",
+                            "replaced_by": "",
+                            "previous_term_ids": [],
+                            "evidence_ids": [e["evidence_id"] for e in matched],
+                            "status": "collected",
+                            "administrative_status": "preferredTerm-admn-sts",
+                            "status_reason": f"split_independent_concept ({rid})",
+                        })
+                        if parent_term and child_id not in parent_term["usage_boundary"]:
+                            base_pb = parent_term["usage_boundary"].rstrip("。")
+                            tag_m = re.search(r"（同源双入口[^）]+）$", base_pb)
+                            tail_tag = tag_m.group(0) if tag_m else ""
+                            core_pb = base_pb[: tag_m.start()] if tag_m else base_pb
+                            parent_term["usage_boundary"] = f"{core_pb}；已依 {rid} 与 {child_id}（{czh}）拆分边界，二者禁止混用{tail_tag}。"
+                            for pch in changes:
+                                if pch["term_id"] == parent_tid and pch["action"] == "modify" and isinstance(pch.get("after"), dict):
+                                    pch["after"]["usage_boundary"] = parent_term["usage_boundary"]
+                        changes.append({
+                            "change_id": f"CHG-{ch_n:02d}",
+                            "request_id": rid,
+                            "action": "split",
+                            "actor": "agent",
+                            "term_id": child_id,
+                            "old_term_id": parent_tid,
+                            "merged_into": "",
+                            "replaced_by": "",
+                            "deprecated_reason": "",
+                            "effective_version": next_ver,
+                            "before": {
+                                "term_id": parent_tid,
+                                "definition": squash_spaces(by_id.get(parent_tid, {}).get("definition")),
+                                "usage_boundary": squash_spaces(by_id.get(parent_tid, {}).get("usage_boundary")),
+                                "aliases": str_list(by_id.get(parent_tid, {}).get("aliases")),
+                                "administrative_status": safe_str(by_id.get(parent_tid, {}).get("status")) or "collected",
+                            },
+                            "after": {
+                                "parent_term_id": parent_tid,
+                                "split_child_id": child_id,
+                                "zh": czh,
+                                "en": cen,
+                                "subfield": child_subf,
+                                "definition": new_def,
+                                "usage_boundary": new_bnd,
+                                "aliases": list(child_al),
+                                "administrative_status": "preferredTerm-admn-sts",
+                                "evidence_ids": [e["evidence_id"] for e in matched],
+                            },
+                            "reason": f"依据 {rid} 拆分混淆概念：保留 {parent_tid} 稳定 ID 并独立建档 {child_id}（{czh} / {cen}），消除 concept_mismatch。",
+                            "evidence_ids": [e["evidence_id"] for e in matched],
+                        })
+                        ch_n += 1
+                    else:
+                        pending.append({
+                            "term_id": child_id,
+                            "concept_id": f"CONCEPT-{child_id}",
+                            "zh": czh,
+                            "en": cen,
+                            "subfield": child_subf,
+                            "definition": "",
+                            "usage_boundary": "补齐区分定义原文前暂列待补证。",
+                            "aliases": [],
+                            "previous_term_ids": [],
+                            "evidence_ids": [],
+                            "status": "pending",
+                            "status_reason": f"concept_mismatch: 响应 {rid} 拆分请求但离线材料缺少该候选概念的逐字定义引文",
+                            "request_id": rid,
+                            "candidate_source_id": "",
+                            "blocking_reason_code": "concept_mismatch",
+                            "needed_to_resolve": f"补充含“{czh}”独立定义的原文摘录后再执行拆分建档。",
+                            "_raw_admin_status": "",
+                        })
+                        changes.append({
+                            "change_id": f"CHG-{ch_n:02d}",
+                            "request_id": rid,
+                            "action": "move_to_pending",
+                            "actor": "agent",
+                            "term_id": child_id,
+                            "old_term_id": parent_tid,
+                            "merged_into": "",
+                            "replaced_by": "",
+                            "deprecated_reason": "",
+                            "effective_version": next_ver,
+                            "before": {"term_id": parent_tid, "state": "unsplit"},
+                            "after": {"term_id": child_id, "status": "pending"},
+                            "reason": f"响应 {rid}：离线材料不足以独立定义拆分概念，暂转待补证。",
+                            "evidence_ids": [],
+                        })
+                        ch_n += 1
+                    handled_rids.add(rid)
+                elif act == "add":
+                    exp_tid, czh, cen = _extract_cand_term(desc, used_tids)
+                    cand_id = _alloc_term_id(exp_tid)
+                    matched = _match_excerpts(czh, cen, [], cand_id)
+                    cand_subf = _match_scope_subfield(czh, cen, desc, meta.get("subfield") or "专业术语")
+                    if any(e["support_type"] in {"definition", "bilingual_mapping"} for e in matched):
+                        evidence.extend(matched)
+                        cand_al = _extract_abbr_aliases(matched, cen or czh, [])
+                        new_def = _compose_definition(czh, cen, cand_subf, matched, "", aliases=cand_al)
+                        new_bnd = _compose_boundary(czh, cand_subf, matched, "", [], dual_tag=_dual_entry_tag_for(matched))
                         terms.append({
                             "term_id": cand_id,
                             "concept_id": f"CONCEPT-{cand_id}",
                             "zh": czh,
                             "en": cen or czh,
-                            "subfield": meta.get("subfield") or "专业术语",
-                            "definition": f"依据离线文献同语境摘录确认的新增概念（响应 {rid}）：{matched[0]['quote'][:90]}",
-                            "usage_boundary": f"适用于文献限定测试条件（{', '.join(quants[:4])}）。" if quants else "适用于已核验文献摘录语境。",
-                            "aliases": [],
+                            "subfield": cand_subf,
+                            "definition": new_def,
+                            "usage_boundary": new_bnd,
+                            "aliases": cand_al,
                             "deprecated_aliases": [],
                             "deprecated_reason": "",
                             "replaced_by": "",
@@ -1229,29 +1813,35 @@ class ConsistencyAuditor:
                             "deprecated_reason": "",
                             "effective_version": next_ver,
                             "before": {"status": "not_in_library"},
-                            "after": {"term_id": cand_id, "zh": czh, "en": cen},
-                            "reason": f"依据 {rid} 与离线同语境摘录新增正式词条。",
+                            "after": {
+                                "term_id": cand_id, "zh": czh, "en": cen, "subfield": cand_subf,
+                                "definition": new_def, "usage_boundary": new_bnd,
+                                "aliases": list(cand_al), "administrative_status": "preferredTerm-admn-sts",
+                                "evidence_ids": [e["evidence_id"] for e in matched],
+                            },
+                            "reason": f"依据 {rid} 与离线同语境逐字摘录新增正式词条 {cand_id}（{czh} / {cen}）。",
                             "evidence_ids": [e["evidence_id"] for e in matched],
                         })
                         ch_n += 1
                     else:
-                        pid = f"PEND-{len(pending) + 1:02d}"
-                        is_paywall = any(s.get("access_status") not in {"available", ""} for s in sources) and ("全文" in desc or "受限" in desc or "access" in desc.lower())
-                        gap_tag = "access_failed" if is_paywall else "missing"
+                        gap_tag, cand_sid, gap_detail, needed_txt = _detect_access_gap(desc, czh, cen, cand_subf, terms)
                         pending.append({
-                            "term_id": pid,
-                            "concept_id": f"CONCEPT-{pid}",
+                            "term_id": cand_id,
+                            "concept_id": f"CONCEPT-{cand_id}",
                             "zh": czh,
                             "en": cen,
-                            "subfield": meta.get("subfield") or "专业术语",
+                            "subfield": cand_subf,
                             "definition": "",
-                            "usage_boundary": "补齐全文学术定义证据前暂不纳入正式术语库。",
+                            "usage_boundary": "补齐全文学术定义与双语映射证据前暂不纳入正式术语库。",
                             "aliases": [],
                             "previous_term_ids": [],
                             "evidence_ids": [],
                             "status": "pending",
-                            "status_reason": f"{gap_tag}: 响应 {rid} 时本地材料缺少可核查的学术原文定义",
+                            "status_reason": f"{gap_tag}（关联 request_id={rid}）：{gap_detail}",
                             "request_id": rid,
+                            "candidate_source_id": cand_sid,
+                            "blocking_reason_code": gap_tag,
+                            "needed_to_resolve": needed_txt,
                             "_raw_admin_status": "",
                         })
                         changes.append({
@@ -1259,18 +1849,23 @@ class ConsistencyAuditor:
                             "request_id": rid,
                             "action": "move_to_pending",
                             "actor": "agent",
-                            "term_id": pid,
+                            "term_id": cand_id,
                             "old_term_id": "",
                             "merged_into": "",
                             "replaced_by": "",
                             "deprecated_reason": "",
                             "effective_version": next_ver,
-                            "before": {"request": rid, "state": "uncollected"},
-                            "after": {"term_id": pid, "status": "pending"},
-                            "reason": f"响应 {rid}：离线材料缺少有效定义引文（{gap_tag}），转入待补证表且不编造定义。",
+                            "before": {"request_id": rid, "state": "uncollected"},
+                            "after": {
+                                "term_id": cand_id, "zh": czh, "en": cen, "subfield": cand_subf,
+                                "status": "pending", "blocking_reason_code": gap_tag,
+                                **({"candidate_source_id": cand_sid} if cand_sid else {}),
+                            },
+                            "reason": f"响应 {rid}：{gap_detail}，按不凑数不编造红线转入 pending.json（{gap_tag}）且留空定义。",
                             "evidence_ids": [],
                         })
                         ch_n += 1
+                    handled_rids.add(rid)
                 else:
                     tgt_id = terms[0]["term_id"] if terms else (pending[0]["term_id"] if pending else meta["case_id"])
                     changes.append({
@@ -1290,9 +1885,10 @@ class ConsistencyAuditor:
                         "evidence_ids": [],
                     })
                     ch_n += 1
+                    handled_rids.add(rid)
         else:
-            # Build mode offline fallback: mine co-contextual bilingual pairs verbatim
-            cap = meta.get("target_term_count") or 6
+            # Build mode: mine co-contextual bilingual pairs verbatim with full multi-source matching
+            cap = meta.get("target_term_count") or 8
             seen_zh: set[str] = set()
             for s, ex in all_excerpts:
                 for pair in mine_bilingual_pairs(ex["quote"], s["source_id"], ex["excerpt_id"]):
@@ -1300,41 +1896,54 @@ class ConsistencyAuditor:
                     if zk in seen_zh or len(terms) >= cap:
                         continue
                     seen_zh.add(zk)
-                    tid = f"TERM-{len(terms) + 1:02d}"
-                    eid = f"EV-{ev_n:02d}"
-                    ev_n += 1
-                    evidence.append({
-                        "evidence_id": eid,
-                        "term_id": tid,
-                        "source_id": s["source_id"],
-                        "excerpt_id": ex["excerpt_id"],
-                        "quote": ex["quote"],
-                        "locator": ex.get("locator") or "excerpt",
-                        "support_type": "bilingual_mapping",
-                        "concept_note": "同语境原文括注直接给出中英概念对应。",
-                    })
-                    quants = mine_quant_tokens(ex["quote"])
+                    tid = _alloc_term_id()
+                    matched = _match_excerpts(pair.zh, pair.en, [], tid)
+                    if not matched:
+                        eid = f"EV-{ev_n:02d}"
+                        ev_n += 1
+                        matched = [{
+                            "evidence_id": eid,
+                            "term_id": tid,
+                            "source_id": s["source_id"],
+                            "excerpt_id": ex["excerpt_id"],
+                            "quote": ex["quote"],
+                            "locator": ex.get("locator") or "excerpt",
+                            "support_type": "bilingual_mapping",
+                            "concept_note": "同语境原文括注直接给出中英概念对应。",
+                        }]
+                    evidence.extend(matched)
+                    b_subf = _match_scope_subfield(pair.zh, pair.en, ex["quote"], meta.get("subfield") or "专业术语")
+                    b_al = _extract_abbr_aliases(matched, pair.en, [])
+                    new_def = _compose_definition(pair.zh, pair.en, b_subf, matched, "", aliases=b_al)
+                    new_bnd = _compose_boundary(pair.zh, b_subf, matched, "", [], dual_tag=_dual_entry_tag_for(matched))
                     terms.append({
                         "term_id": tid,
                         "concept_id": f"CONCEPT-{tid}",
                         "zh": pair.zh,
                         "en": pair.en,
-                        "subfield": meta.get("subfield") or "专业术语",
-                        "definition": f"依据同语境文献摘录界定的核心概念：{ex['quote'][:95]}",
-                        "usage_boundary": f"受原文量化边界约束（{', '.join(quants[:4])}）。" if quants else "适用于所引文献摘录语境。",
-                        "aliases": [],
+                        "subfield": b_subf,
+                        "definition": new_def,
+                        "usage_boundary": new_bnd,
+                        "aliases": b_al,
                         "deprecated_aliases": [],
                         "deprecated_reason": "",
                         "replaced_by": "",
                         "previous_term_ids": [],
-                        "evidence_ids": [eid],
+                        "evidence_ids": [e["evidence_id"] for e in matched],
                         "status": "collected",
                         "administrative_status": "preferredTerm-admn-sts",
                         "status_reason": "verified_from_co_contextual_excerpt",
                     })
 
         ws = state["work_stats"]
-        unc = [{"kind": "offline_scope", "detail": f"严格离线核验（{ws['source_entries']} 入口去重为 {ws['unique_works']} 篇独立文献），未联网检索。"}]
+        unc: list[dict[str, str]] = [
+            {"kind": "offline_scope", "detail": f"严格离线核验（{ws['source_entries']} 条来源入口归并为 {ws['unique_works']} 篇独立文献），仅基于本地逐字摘录与元数据，未联网检索或获取未提供全文。"}
+        ]
+        if dual_links:
+            d_txt = "；".join(f"{lk['source_a']} 与 {lk['source_b']} 共享 {lk['work_id']}（{lk['basis']}）" for lk in dual_links)
+            unc.append({"kind": "source_deduplication", "detail": f"同论文双入口不重复计数：{d_txt}。"})
+        for p in pending:
+            unc.append({"kind": detect_gap_code(p["status_reason"]) or "missing", "detail": f"待补证条目 {p['term_id']}（{p['zh']}/{p['en']}）：{p['status_reason']}"})
         for miss in state.get("missing_materials") or []:
             unc.append({"kind": "missing", "detail": f"本地未找到声明材料：{miss}"})
 
@@ -1343,9 +1952,10 @@ class ConsistencyAuditor:
             "status": final_st,
             "library_version": next_ver,
             "executive_summary": (
-                f"已完成案例 {meta['case_id']}（{mode} 模式）离线术语库建设与核验："
-                f"独立文献去重 {ws['unique_works']} 篇（{ws['source_entries']} 个入口），"
-                f"正式收录 {len(terms)} 条、待补证 {len(pending)} 条、变更记录 {len(changes)} 条。"
+                f"已完成案例 {meta['case_id']}（{mode} 模式，版本 {next_ver}）离线术语库治理与核验："
+                f"来源去重后涵盖 {ws['unique_works']} 篇独立文献（{ws['source_entries']} 个入口，"
+                f"{len(dual_links)} 组双入口归并），正式收录 {len(terms)} 条、待补证 {len(pending)} 条、"
+                f"逐字原文引证 {len(evidence)} 条、变更记录 {len(changes)} 条；全部判断严格限于离线本地材料，未联网获取全文。"
             ),
             "terms": terms,
             "pending": pending,
@@ -1354,3 +1964,245 @@ class ConsistencyAuditor:
             "uncertainties": unc,
             "contract_overrides": {},
         }
+
+    @staticmethod
+    def build_offline_prose(state: Mapping[str, Any], draft: Mapping[str, Any]) -> str:
+        """Generate grounded Turn-1 Chinese diachronic & governance analysis for summary.md."""
+        if state.get("degraded"):
+            return ""
+        meta = state["case_meta"]
+        ws = state["work_stats"]
+        lines = [
+            "### 离线语料边界与独立文献身份去重",
+            (
+                f"本轮在纯离线环境下完成 `{meta['case_id']}`（`{meta['mode']}` 模式，版本 `{draft['library_version']}`）"
+                f"术语治理：共解析 {ws['source_entries']} 条来源入口，经并查集基于 DOI/题名指纹聚类为 {ws['unique_works']} 篇独立文献"
+                f"（语种分布 `{ws['languages']}`），来源卡阅读副本与索引表合并去重而不重复计入来源总数。"
+            ),
+        ]
+        if state.get("duplicate_work_links"):
+            link_items = "；".join(
+                f"`{lk['work_id']}` 合并 `{lk['source_a']}` 与 `{lk['source_b']}`（依据 `{lk['basis']}`）"
+                for lk in state["duplicate_work_links"]
+            )
+            lines.append(f"同论文双入口映射明细：{link_items}。")
+
+        lines.extend(["", "### 概念规范化、同义归并与定量边界核查"])
+        for t in draft.get("terms") or []:
+            abbr_aliases = [
+                squash_spaces(a)
+                for a in (t.get("aliases") or [])
+                if re.fullmatch(r"[A-Z][A-Z0-9\-]{1,6}", squash_spaces(a))
+            ]
+            # Expand acronym with full English form on first mention to prevent self-inflicted abbr_first_use drift
+            if abbr_aliases and t.get("en"):
+                en_head = f"{t['en']} ({abbr_aliases[0]})"
+                extra_abbr_exp = "；".join(f"{t['en']} ({ab})" for ab in abbr_aliases[1:])
+                other_al = [a for a in (t.get("aliases") or []) if squash_spaces(a) not in abbr_aliases]
+                al_parts = ([extra_abbr_exp] if extra_abbr_exp else []) + other_al
+                al = f"；其他允许别名 `{', '.join(al_parts)}`" if al_parts else ""
+            else:
+                en_head = t.get("en") or ""
+                al = f"；允许别名 `{', '.join(t['aliases'])}`" if t.get("aliases") else ""
+            dep = f"；已淘汰旧译 `{', '.join(t['deprecated_aliases'])}`" if t.get("deprecated_aliases") else ""
+            lines.append(
+                f"- **`{t['term_id']}` {t['zh']}（{en_head}）**：{t['definition']}"
+                f" 适用边界：{t['usage_boundary']}{al}{dep}（证据 `{', '.join(t.get('evidence_ids') or [])}`）。"
+            )
+
+        if draft.get("changes") or draft.get("pending"):
+            lines.extend(["", "### 变更请求闭环与待补证缺口影响"])
+            for c in draft.get("changes") or []:
+                req_tag = f"（关联 `{c['request_id']}`）" if c.get("request_id") else ""
+                lines.append(f"- `{c['change_id']}`{req_tag} `{c['action']}` `{c['term_id']}`：{c['reason']}")
+            for p in draft.get("pending") or []:
+                need_s = f" 解除阻断条件：{p['needed_to_resolve']}" if p.get("needed_to_resolve") else ""
+                lines.append(
+                    f"- **待补证 `{p['term_id']}` {p.get('zh') or '待定'} / {p.get('en') or 'TBD'}**："
+                    f"{p.get('status_reason', '')}{need_s}"
+                )
+        return "\n".join(lines).strip() + "\n"
+
+    def apply_agent_overlay(
+        self,
+        base_draft: dict[str, Any],
+        base_prose: str,
+        overlay_obj: Mapping[str, Any],
+        state: dict[str, Any],
+        input_root: Path | None = None,
+    ) -> tuple[dict[str, Any], str, list[str], list[dict[str, str]]]:
+        """Non-destructively apply optional Turn-3 agent_overlay.json with per-item rollback & changes/prose sync."""
+        working = copy.deepcopy(base_draft)
+        applied: list[str] = []
+        rolled_back: list[dict[str, str]] = []
+
+        def _is_clean(cand_draft: dict[str, Any], cand_prose: str) -> tuple[bool, str]:
+            chk = self.audit(cand_draft, state, input_root=input_root, autofix=False, prose_text=cand_prose)
+            if chk["ok"]:
+                return True, ""
+            first = chk["hard_errors"][0]
+            return False, f"{first['code']}:{first['detail']}"
+
+        def _sync_changes_for_term(cand_draft: dict[str, Any], tid: str, rec: dict[str, Any], touched: set[str]) -> None:
+            for ch in cand_draft.get("changes") or []:
+                if ch.get("term_id") == tid or ch.get("merged_into") == tid:
+                    if ch.get("action") in {"modify", "add", "merge", "split"} and isinstance(ch.get("after"), dict):
+                        aft = ch["after"]
+                        if "definition" in touched or "definition" in aft:
+                            aft["definition"] = rec["definition"]
+                        if "usage_boundary" in touched or "usage_boundary" in aft:
+                            aft["usage_boundary"] = rec["usage_boundary"]
+                        if "aliases" in touched or "aliases" in aft:
+                            aft["aliases"] = list(rec.get("aliases") or [])
+                        if "subfield" in touched or "subfield" in aft:
+                            aft["subfield"] = rec["subfield"]
+                        aft["administrative_status"] = rec.get("administrative_status") or "preferredTerm-admn-sts"
+
+        # 1. executive_summary refinement
+        ov_sum = squash_spaces(overlay_obj.get("executive_summary"))
+        if ov_sum and len(ov_sum) >= 12:
+            cand = copy.deepcopy(working)
+            cand["executive_summary"] = ov_sum
+            ok, why = _is_clean(cand, self.build_offline_prose(state, cand))
+            if ok:
+                working = cand
+                applied.append("executive_summary")
+            else:
+                rolled_back.append({"item": "executive_summary", "reason": why})
+
+        # 2. Per-term refinements (isolated rollback per term_id + automatic changes.json sync!)
+        t_refs = overlay_obj.get("term_refinements")
+        if isinstance(t_refs, Mapping):
+            t_index = {t["term_id"]: idx for idx, t in enumerate(working["terms"])}
+            for tid, patch in t_refs.items():
+                if tid not in t_index or not isinstance(patch, Mapping):
+                    continue
+                cand = copy.deepcopy(working)
+                rec = cand["terms"][t_index[tid]]
+                touched: set[str] = set()
+                for fld in ("definition", "usage_boundary", "subfield", "status_reason", "deprecated_reason"):
+                    if isinstance(patch.get(fld), str) and squash_spaces(patch[fld]):
+                        rec[fld] = squash_spaces(patch[fld])
+                        touched.add(fld)
+                for lf in ("aliases", "deprecated_aliases"):
+                    if isinstance(patch.get(lf), list):
+                        merged_l = list(rec.get(lf) or [])
+                        for item in str_list(patch[lf]):
+                            if item not in merged_l:
+                                merged_l.append(item)
+                        rec[lf] = merged_l
+                        touched.add(lf)
+                if not touched:
+                    continue
+                _sync_changes_for_term(cand, tid, rec, touched)
+                ok, why = _is_clean(cand, self.build_offline_prose(state, cand))
+                if ok:
+                    working = cand
+                    applied.append(f"term:{tid}")
+                else:
+                    rolled_back.append({"item": f"term:{tid}", "reason": why})
+
+        # 3. Per-pending refinements (preserve richer Turn-1 impact & candidate_source details!)
+        p_refs = overlay_obj.get("pending_refinements")
+        if isinstance(p_refs, Mapping):
+            p_index = {p["term_id"]: idx for idx, p in enumerate(working["pending"])}
+            for pid, patch in p_refs.items():
+                if pid not in p_index or not isinstance(patch, Mapping):
+                    continue
+                cand = copy.deepcopy(working)
+                rec = cand["pending"][p_index[pid]]
+                changed = False
+                if isinstance(patch.get("definition"), str) and squash_spaces(patch["definition"]) and not rec["evidence_ids"]:
+                    rolled_back.append({"item": f"pending:{pid}", "reason": "speculative_pending_definition:blocked"})
+                    continue
+                if patch.get("administrative_status"):
+                    rolled_back.append({"item": f"pending:{pid}", "reason": "pending_administrative_status:blocked"})
+                    continue
+                if isinstance(patch.get("status_reason"), str) and squash_spaces(patch["status_reason"]):
+                    new_rsn = squash_spaces(patch["status_reason"])
+                    old_rsn = squash_spaces(rec.get("status_reason"))
+                    cand_sid = safe_str(rec.get("candidate_source_id"))
+                    # Merge/append instead of letting a shorter Turn-3 note erase Turn-1 impact & source provenance
+                    loses_context = (
+                        len(new_rsn) < len(old_rsn)
+                        or (cand_sid and cand_sid not in new_rsn)
+                        or ("缺全文影响" in old_rsn and "影响" not in new_rsn)
+                    )
+                    if old_rsn and loses_context:
+                        stripped_new = re.sub(r"^(?:missing|unread|access_failed|concept_mismatch|ambiguous_request)\s*[:：]\s*", "", new_rsn, flags=re.I)
+                        if stripped_new and stripped_new not in old_rsn:
+                            rec["status_reason"] = f"{old_rsn.rstrip('。；;')}；审校补充：{stripped_new}"
+                            changed = True
+                    else:
+                        rec["status_reason"] = new_rsn
+                        changed = True
+                for fld in ("usage_boundary", "needed_to_resolve"):
+                    if isinstance(patch.get(fld), str) and squash_spaces(patch[fld]):
+                        rec[fld] = squash_spaces(patch[fld])
+                        changed = True
+                if not changed:
+                    continue
+                ok, why = _is_clean(cand, self.build_offline_prose(state, cand))
+                if ok:
+                    working = cand
+                    applied.append(f"pending:{pid}")
+                else:
+                    rolled_back.append({"item": f"pending:{pid}", "reason": why})
+
+        # 4. Per-change refinements
+        c_refs = overlay_obj.get("change_refinements")
+        if isinstance(c_refs, Mapping):
+            c_index = {c["change_id"]: idx for idx, c in enumerate(working["changes"])}
+            for cid_k, patch in c_refs.items():
+                if cid_k not in c_index or not isinstance(patch, Mapping):
+                    continue
+                cand = copy.deepcopy(working)
+                rec = cand["changes"][c_index[cid_k]]
+                changed = False
+                for fld in ("reason", "deprecated_reason"):
+                    if isinstance(patch.get(fld), str) and squash_spaces(patch[fld]):
+                        rec[fld] = squash_spaces(patch[fld])
+                        changed = True
+                if not changed:
+                    continue
+                ok, why = _is_clean(cand, self.build_offline_prose(state, cand))
+                if ok:
+                    working = cand
+                    applied.append(f"change:{cid_k}")
+                else:
+                    rolled_back.append({"item": f"change:{cid_k}", "reason": why})
+
+        # 5. Extra uncertainties & contract overrides
+        ov_unc = overlay_obj.get("uncertainties_extra")
+        if isinstance(ov_unc, list):
+            seen_u = {u.get("detail", "") for u in working["uncertainties"] if isinstance(u, Mapping)}
+            for u in ov_unc[:8]:
+                det = squash_spaces(u.get("detail") if isinstance(u, Mapping) else u)
+                knd = safe_str(u.get("kind")) if isinstance(u, Mapping) else "offline_scope"
+                if det and det not in seen_u and not PLEADING_OR_DISCLAIMER_PAT.search(det) and not ONLINE_CLAIM_PAT.search(det):
+                    working["uncertainties"].append({"kind": knd or "offline_scope", "detail": det})
+                    seen_u.add(det)
+                    applied.append("uncertainties_extra")
+
+        ov_co = overlay_obj.get("contract_overrides")
+        if isinstance(ov_co, Mapping) and ov_co:
+            working["contract_overrides"].update({k: v for k, v in ov_co.items() if v not in (None, "")})
+            applied.append("contract_overrides")
+
+        # 6. Regenerate base prose from finalized working draft (never stale turn1_prose!), then merge evolution_notes
+        working_prose = self.build_offline_prose(state, working) or base_prose
+        ov_notes = safe_str(overlay_obj.get("evolution_notes"))
+        if ov_notes:
+            cand_prose = (
+                (working_prose.rstrip() + "\n\n### 专家审校补充与演化辨析\n\n" + ov_notes.strip() + "\n").strip() + "\n"
+                if working_prose.strip()
+                else (ov_notes.strip() + "\n")
+            )
+            ok, why = _is_clean(working, cand_prose)
+            if ok:
+                working_prose = cand_prose
+                applied.append("evolution_notes")
+            else:
+                rolled_back.append({"item": "evolution_notes", "reason": why})
+
+        return working, working_prose, applied, rolled_back

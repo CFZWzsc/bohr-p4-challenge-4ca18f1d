@@ -390,6 +390,7 @@ class CorpusHarvester:
             "degraded": False,
             "input_missing": False,
             "input_empty": False,
+            "effective_root": str(root_dir),
             "missing_materials": missing_notes,
             "case_meta": cfg_meta,
             "library_version_in": lib_version_in,
@@ -460,6 +461,10 @@ class CorpusHarvester:
                         case_obj = dict(s_obj)
         else:
             root_dir = target
+            if not (root_dir / "input.json").is_file() and not (root_dir / "case.json").is_file():
+                nested = self._discover_nested_case_root(root_dir)
+                if nested is not None:
+                    root_dir = nested
             if (root_dir / "input.json").is_file():
                 p = parse_json_file(root_dir / "input.json")
                 if isinstance(p, Mapping):
@@ -509,11 +514,34 @@ class CorpusHarvester:
         return root_dir, meta, merged, False, False, missing_notes
 
     @staticmethod
+    def _discover_nested_case_root(base: Path) -> Path | None:
+        """Auto-discover Wenyon nested case layouts (environment/cases/*/input.json, cases/*/input.json, etc.)."""
+        patterns = (
+            "environment/cases/*/input.json",
+            "environment/cases/*/case.json",
+            "cases/*/input.json",
+            "cases/*/case.json",
+            "*/input.json",
+            "*/case.json",
+            "*/*/input.json",
+            "*/*/case.json",
+        )
+        for pat in patterns:
+            hits = sorted(
+                p for p in base.glob(pat)
+                if p.is_file() and not any(part.startswith(".") or part == "__pycache__" for part in p.relative_to(base).parts)
+            )
+            if hits:
+                return hits[0].parent
+        return None
+
+    @staticmethod
     def _make_degraded_state(meta: dict[str, Any], missing: bool, empty: bool, notes: list[str]) -> dict[str, Any]:
         return {
             "degraded": True,
             "input_missing": missing,
             "input_empty": empty,
+            "effective_root": "",
             "missing_materials": notes,
             "case_meta": meta,
             "library_version_in": "1.0.0",
@@ -860,3 +888,78 @@ class CorpusHarvester:
                 lines.append(f"  QUOTE: {squash_spaces(ev.get('quote', ''))}")
             lines.append("")
         return "\n".join(lines).strip() + "\n"
+
+    @staticmethod
+    def render_turn1_brief(
+        state: Mapping[str, Any],
+        draft: Mapping[str, Any],
+        audit_res: Mapping[str, Any],
+        pub: Mapping[str, Any],
+        max_bytes: int = 4400,
+    ) -> str:
+        """Emit compact <= 4,500 B Turn-1 brief for Turn-2 read_file & optional Turn-3 tiny overlay."""
+        meta = state["case_meta"]
+        counts = pub["counts"]
+        lines = [
+            f"# Turn-1 Verified Brief (`{meta['case_id']}` | mode=`{meta['mode']}` | status=`{pub['status']}`)",
+            "",
+            f"- **Turn-1 Complete**: Minified `/app/output/result.json` (`{pub['result_bytes']} B` <= 18,500 B) and all 11 companion files (`terms.json`, `pending.json`, `sources.json`, `evidence.json`, `changes.json`, `run-log.json`, `terminology.tbx`, `glossary.csv`, `consistency_audit.json`, `summary.md`, `raw/raw_automatic_snapshot.json`) are ALREADY written and verified (`ok={audit_res['ok']}`).",
+            f"- **Counts**: collected=`{counts['collected_terms']}`, pending=`{counts['pending_terms']}`, sources=`{counts['sources']}` (`unique_works={counts['unique_works']}`), evidence=`{counts['evidence']}`, changes=`{counts['changes']}`, consistency_issues=`{counts['consistency_issues']}`.",
+        ]
+        if state.get("duplicate_work_links"):
+            link_str = "; ".join(
+                f"{lk['work_id']}:{lk['source_a']}<->{lk['source_b']}({lk['basis']})"
+                for lk in state["duplicate_work_links"][:5]
+            )
+            lines.append(f"- **Work Dedup**: {link_str}")
+        if meta.get("output_contract_keys"):
+            lines.append(f"- **Contract Keys**: `{', '.join(meta['output_contract_keys'])}`")
+        lines.append("")
+
+        lines.append("## Turn-1 Snapshot (Terms / Pending / Changes / Consistency)")
+        for t in (draft.get("terms") or [])[:10]:
+            lines.append(
+                f"- `{t['term_id']}` **{t['zh']}** / *{t['en']}* | aliases=`{t.get('aliases', [])}` | ev=`{t.get('evidence_ids', [])}` | def={squash_spaces(t.get('definition', ''))[:72]}"
+            )
+        for p in (draft.get("pending") or [])[:6]:
+            lines.append(
+                f"- `[PENDING] {p['term_id']}` **{p.get('zh') or '?'}** / *{p.get('en') or '?'}* (req=`{p.get('request_id') or '-'}`): {squash_spaces(p.get('status_reason', ''))[:85]}"
+            )
+        for ch in (draft.get("changes") or [])[:10]:
+            lines.append(
+                f"- `[CHG] {ch['change_id']}` req=`{ch.get('request_id') or '-'}` `{ch['action']}` `{ch['term_id']}`: {squash_spaces(ch.get('reason', ''))[:72]}"
+            )
+        findings = audit_res.get("consistency_findings") or []
+        if findings:
+            f_sum = "; ".join(f"{f['issue_id']}:{f['category']}@{f['location']}" for f in findings[:6])
+            lines.append(f"- **Consistency Findings ({len(findings)})**: {f_sum}")
+        else:
+            lines.append("- **Consistency Findings**: `0` (clean)")
+
+        ev_list = draft.get("evidence") or []
+        if ev_list:
+            lines.append("")
+            lines.append("## Verbatim Quote Anchor Preview (Full Ledger: `/app/work/quote_ledger.txt`)")
+            for ev in ev_list[:6]:
+                lines.append(f"- `{ev['evidence_id']}` ({ev['term_id']} <- {ev['source_id']}/{ev.get('excerpt_id', '')}): {squash_spaces(ev.get('quote', ''))[:95]}")
+
+        footer_lines = [
+            "",
+            "## Optional Turn-3 Tiny Overlay (`/app/work/agent_overlay.json`, STRICTLY <= 2,500 B)",
+            "Turn-1 already emitted verified `result.json` + all companion files. Only if refining wording, boundaries, or analysis, write this compact JSON overlay, then run `finalize --autofix`:",
+            "```json",
+            '{"executive_summary":"optional refined overview","evolution_notes":"optional 300-800 char diachronic/boundary analysis","term_refinements":{"TERM-ID":{"definition":"genus+differentia","usage_boundary":"exact bounds","aliases":[]}},"pending_refinements":{"PEND-ID":{"status_reason":"gap_code: impact"}},"change_refinements":{"CHG-ID":{"reason":"rationale"}},"uncertainties_extra":[],"contract_overrides":{}}',
+            "```",
+        ]
+        footer = "\n".join(footer_lines) + "\n"
+        footer_b = footer.encode("utf-8")
+        body = "\n".join(lines).strip() + "\n"
+        budget = max_bytes - len(footer_b)
+        body_b = body.encode("utf-8")
+        if len(body_b) > budget:
+            body = body_b[: max(200, budget - 48)].decode("utf-8", errors="ignore").rstrip() + "\n...(brief trimmed; see quote_ledger.txt)\n"
+        out = body + footer
+        out_b = out.encode("utf-8")
+        if len(out_b) > max_bytes:
+            out = out_b[: max_bytes - 4].decode("utf-8", errors="ignore").rstrip() + "\n"
+        return out

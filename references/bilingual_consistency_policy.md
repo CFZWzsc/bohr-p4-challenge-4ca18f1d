@@ -20,7 +20,7 @@
   - `concept_mismatch`：中英概念实指存在实质冲突；
   - `ambiguous_request`：维护请求含义不清，无法唯一裁决。
 
-## 3. 非破坏性 `--autofix` 边界与产物契约
+## 3. 非破坏性增量合并、`--autofix` 边界与产物契约
 
-- **严格非破坏性**：`--autofix` 绝不删改已核验的正式词条，绝不替无证据待补证项编造定义，仅执行安全对齐（剥离待补证项的废弃行政标签、清空无证据待补证项的推测性定义、对 `>=0.88` 空白标点微漂引文贴合原句、回填缺失的 `merged_into`/`old_term_id`/`evidence_ids`、将完整核验案例的 `partial` 状态提升为 `answered`）。
-- **磁盘完整 + `result.json` 控长**：磁盘落盘 7 份标准文件（`terms.json`、`pending.json`、`sources.json`、`evidence.json`、`changes.json`、`run-log.json`、`summary.md`）+ 4 份增强产物（`terminology.tbx`、`glossary.csv`、`consistency_audit.json`、`raw/raw_automatic_snapshot.json`）；`result.json` 严格控长在 `<= 19,500 B` 内并完整展平 `output_contract` 根键与路径绑定。
+- **首轮完整落盘 + 逐项隔离回滚**：步骤 1（`harvest`）即确定性落盘全部 12 份通过核验的交付件及压缩版 `result.json`（`<= 18,500 B`）；步骤 4（`finalize --autofix`）对可选轻量增量 `/app/work/agent_overlay.json`（`<= 2,500 B`）执行逐项不变量校验，仅合并通过检查的改进项，对翻转不等号、循环定义或向无证据待补证项写入推测定义的违规单项自动孤立回滚至步骤 1 基线，绝不破坏其余已核验词条。
+- **磁盘完整 + `result.json` 严格控长**：磁盘落盘 7 份标准文件（`terms.json`、`pending.json`、`sources.json`、`evidence.json`、`changes.json`、`run-log.json`、`summary.md`）+ 4 份增强产物（`terminology.tbx`、`glossary.csv`、`consistency_audit.json`、`raw/raw_automatic_snapshot.json`）；`result.json` 始终以无多余空格压缩 JSON 输出，严格控长在 `<= 18,500 B` 内并 100% 展平锚点与 `output_contract` 全部根键。

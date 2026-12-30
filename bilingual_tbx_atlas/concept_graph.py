@@ -92,8 +92,8 @@ SI_NOTATION_FAMILIES: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 DOI_PATTERN = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)\b")
-ZH_PAREN_EN = re.compile(r"([\u4e00-\u9fff][^\s()（）,，;；。:：]{1,22})\s*[（(]\s*([A-Za-z][A-Za-z0-9\s\-/,.'+]{1,64})\s*[）)]")
-EN_PAREN_ZH = re.compile(r"\b([A-Za-z][A-Za-z0-9\s\-/]{2,48})\s*[（(]\s*([\u4e00-\u9fff][^\s()（）,，;；。:：]{1,22})\s*[）)]")
+ZH_PAREN_EN = re.compile(r"((?:[A-Za-z0-9α-ωΑ-Ω\-]{1,4})?[\u4e00-\u9fff][^\s()（）,，;；。:：“”\"'「」]{1,22})\s*[（(]\s*([A-Za-z][A-Za-z0-9\s\-/,.'+]{1,64})\s*[）)]")
+EN_PAREN_ZH = re.compile(r"\b([A-Za-z][A-Za-z0-9\s\-/]{2,48})\s*[（(]\s*((?:[A-Za-z0-9α-ωΑ-Ω\-]{1,4})?[\u4e00-\u9fff][^\s()（）,，;；。:：“”\"'「」]{1,22})\s*[）)]")
 ABBR_PAREN = re.compile(r"([A-Za-z][A-Za-z0-9\-\s]{4,56}|[\u4e00-\u9fff]{2,18})\s*[（(]\s*([A-Z][A-Z0-9\-]{1,7})\s*[）)]")
 BARE_ABBR = re.compile(r"(?<![A-Za-z0-9\-/])([A-Z]{2,6}(?:[0-9][A-Z0-9]*)?)(?![A-Za-z0-9\-])")
 INEQ_SCAN = re.compile(
@@ -101,10 +101,12 @@ INEQ_SCAN = re.compile(
     re.IGNORECASE,
 )
 QUANT_TOKEN = re.compile(
-    r"(?:(?:<=|>=|<|>|≤|≥|~|≈)\s*)?\d+(?:\.\d+)?(?:\s*[-–—~～至到]\s*\d+(?:\.\d+)?)?\s*"
+    r"(?:(?:<=|>=|<|>|≤|≥|~|≈)\s*)?\d+(?:\.\d+)?(?:e[+-]?\d+)?(?:\s*[-–—~～至到]\s*\d+(?:\.\d+)?(?:e[+-]?\d+)?)?\s*"
     r"(?:nm|μm|µm|um|mm|Å|eV|meV|mV|V|K|°C|℃|Pa|kPa|MPa|GPa|%|wt%|mol%|RH|"
-    r"cm³/g|cm3/g|m²/g|m2/g|mL/g|mS/cm|S/cm|mA/cm²|mA/cm2|mAh/g|h|min|s)"
-    r"|(?:p\s*/\s*p[0₀]\s*(?:<=|>=|<|>|≤|≥|=|≈)?\s*\d+(?:\.\d+)?(?:\s*[-–—~～]\s*\d+(?:\.\d+)?)?)",
+    r"cm\^-3|cm⁻³|cm³/g|cm3/g|m²/g|m2/g|mL/g|mS/cm|S/cm|mA/cm²|mA/cm2|mAh/g|fs|ps|ns|μs|us|ms|h|min|s)"
+    r"|(?:p\s*/\s*p[0₀]\s*(?:<=|>=|<|>|≤|≥|=|≈)?\s*\d+(?:\.\d+)?(?:\s*[-–—~～]\s*\d+(?:\.\d+)?)?)"
+    r"|(?:0\.\d{2,4}\s*(?:threshold|判据|criterion))"
+    r"|(?:1-sun\s+AM1\.5G)",
     re.IGNORECASE,
 )
 COMMON_NON_DOMAIN_ABBRS = frozenset({
@@ -211,10 +213,13 @@ def contains_cjk(text: str) -> bool:
 
 
 FULL_AND_ABBR_PAT = re.compile(r"^([A-Za-z][A-Za-z0-9\s\-/']{3,58})[,;]\s*([A-Z][A-Z0-9\-]{1,8})$")
+SLASH_BILINGUAL_PAT = re.compile(
+    r"([\u4e00-\u9fff][^\s/()（）,，;；。:：“”\"'「」]{1,22})\s*/\s*([A-Za-z][A-Za-z0-9\s\-']{2,56})"
+)
 
 
 def mine_bilingual_pairs(text: str, source_id: str = "", excerpt_id: str = "") -> list[BilingualPair]:
-    """Mine co-contextual ZH(EN) and EN(ZH) parenthetical mappings, splitting 'Full Name, ABBR' cleanly."""
+    """Mine co-contextual ZH(EN), EN(ZH), and slash-delimited ZH / EN mappings."""
     found: list[BilingualPair] = []
     seen: set[tuple[str, str]] = set()
 
@@ -224,6 +229,9 @@ def mine_bilingual_pairs(text: str, source_id: str = "", excerpt_id: str = "") -
             return
         split_hit = FULL_AND_ABBR_PAT.match(en)
         clean_en = squash_spaces(split_hit.group(1)) if split_hit else en
+        clean_en = re.split(r"[,，;；]", clean_en, maxsplit=1)[0].strip()
+        if len(clean_en) < 2:
+            return
         if (zh, clean_en) not in seen:
             seen.add((zh, clean_en))
             found.append(BilingualPair(zh, clean_en, source_id, excerpt_id))
@@ -231,6 +239,8 @@ def mine_bilingual_pairs(text: str, source_id: str = "", excerpt_id: str = "") -
     for zh_r, en_r in ZH_PAREN_EN.findall(text):
         _emit(zh_r, en_r)
     for en_r, zh_r in EN_PAREN_ZH.findall(text):
+        _emit(zh_r, en_r)
+    for zh_r, en_r in SLASH_BILINGUAL_PAT.findall(text):
         _emit(zh_r, en_r)
     return found
 

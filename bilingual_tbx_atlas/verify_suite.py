@@ -1,8 +1,11 @@
-"""Built-in 12-check offline verification suite for Bilingual TBX Atlas."""
+"""Built-in 15-check offline verification suite for Bilingual TBX Atlas."""
 from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from typing import Any
@@ -179,7 +182,7 @@ def run_verification_suite(pkg_root: Path | None = None) -> dict[str, Any]:
         tbx_root = ET.fromstring((c2_out / "terminology.tbx").read_text(encoding="utf-8"))
         assert tbx_root.tag.endswith("tbx") and (c2_out / "glossary.csv").is_file() and (c2_out / "consistency_audit.json").is_file()
         sum_txt = (c2_out / "summary.md").read_text(encoding="utf-8")
-        assert "| `PV-T01`" in sum_txt and "演进评述" in sum_txt and em2["result_bytes"] <= 19500
+        assert "| `PV-T01`" in sum_txt and "演进评述" in sum_txt and em2["result_bytes"] <= 18500
         results.append({"check": "c02_build_work_dedup_tbx_csv_clean", "pass": True})
 
         # 2. C01 Audit of existing library + pending hygiene
@@ -339,17 +342,116 @@ def run_verification_suite(pkg_root: Path | None = None) -> dict[str, Any]:
             ad = auditor.audit(dd, st_d, input_root=demo_dir, autofix=True)
             assert ad["ok"] is True and len(ad["consistency_findings"]) >= 1, ad
             em_d = ArtifactEmitter(root / "od").emit_all(st_d, dd, ad, dd, now_iso8())
-            assert em_d["status"] == "answered" and em_d["result_bytes"] <= 19500
+            assert em_d["status"] == "answered" and em_d["result_bytes"] <= 18500
         results.append({"check": "three_state_and_bundled_demo", "pass": True})
 
-        # 12. Result compaction <= 19,500 B while keeping full summary.md
+        # 12. Result compaction <= 18,500 B minified while preserving 100% anchor keys & full summary.md
         long_prose = "### 深度分析\n" + ("跨文献钙钛矿光伏术语演进分析与边界核验。" * 900)
         bloat_draft = normalize_draft(_baseline_valid_draft(), st2)
         bloat_t0 = next(iter(bloat_draft["terms"]))
         bloat_t0["definition"] += " " + ("细化条件说明" * 400)
         ar_bl = auditor.audit(bloat_draft, st2, input_root=c2_in, autofix=True, prose_text=long_prose)
         em_bl = ArtifactEmitter(root / "obloat").emit_all(st2, bloat_draft, ar_bl, bloat_draft, now_iso8(), prose_notes=long_prose)
-        assert em_bl["result_bytes"] <= 19500 and em_bl["summary_bytes"] >= 35000
-        results.append({"check": "result_compaction_19500b_and_full_summary", "pass": True})
+        bloat_res_raw = (root / "obloat" / "result.json").read_text(encoding="utf-8")
+        bloat_obj = json.loads(bloat_res_raw)
+        anchor_keys = {
+            "case_id", "mode", "library_version", "status", "status_reason", "executive_summary",
+            "counts", "terms", "pending", "changes", "sources", "evidence", "uncertainties",
+            "verification", "artifacts", "terms_file", "pending_file", "sources_file",
+            "evidence_file", "changes_file", "run_log_file", "summary_file",
+        }
+        assert em_bl["result_bytes"] <= 18500 and em_bl["summary_bytes"] >= 35000
+        assert "\n" not in bloat_res_raw and anchor_keys <= set(bloat_obj.keys())
+        results.append({"check": "result_compaction_18500b_minified_anchor_superset", "pass": True})
+
+        # 13. Turn-1 harvest standalone completeness + Turn-3 overlay per-item rollback + Turn-4 finalize
+        cli_fp = (pkg_root / "scripts" / "run_skill.py") if pkg_root else None
+        if cli_fp and cli_fp.is_file():
+            t1_src = (pkg_root / "examples" / "perovskite_tandem_tbx_demo") if (pkg_root and (pkg_root / "examples" / "perovskite_tandem_tbx_demo").is_dir()) else c3_in
+            t1_wk, t1_out = root / "t1_wk", root / "t1_out"
+            p_harv = subprocess.run(
+                [sys.executable, "-B", str(cli_fp), "harvest", "--input", str(t1_src), "--work", str(t1_wk), "--out", str(t1_out)],
+                capture_output=True, text=True, encoding="utf-8", timeout=45, check=False,
+            )
+            assert p_harv.returncode == 0 and len(p_harv.stdout.encode("utf-8")) <= 1500, p_harv.stdout + p_harv.stderr
+            harv_j = json.loads(p_harv.stdout.strip())
+            req_companions = (
+                "terms.json", "pending.json", "sources.json", "evidence.json", "changes.json",
+                "run-log.json", "terminology.tbx", "glossary.csv", "consistency_audit.json",
+                "summary.md", "raw/raw_automatic_snapshot.json", "result.json",
+            )
+            assert harv_j["ok"] is True and harv_j["status"] == "answered"
+            assert 1 <= harv_j["result_bytes"] <= 18500 and harv_j["brief_bytes"] <= 4500
+            assert all((t1_out / rel).is_file() for rel in req_companions)
+            t1_res = json.loads((t1_out / "result.json").read_text(encoding="utf-8"))
+            assert anchor_keys <= set(t1_res.keys())
+            results.append({"check": "turn1_harvest_standalone_complete", "pass": True})
+
+            # 14. Turn-3 agent_overlay.json + Turn-4 finalize --autofix per-item rollback & changes/prose sync
+            t1_terms = t1_res["terms"]
+            t1_pend = t1_res["pending"]
+            first_tid = t1_terms[0]["term_id"]
+            second_tid = t1_terms[1]["term_id"] if len(t1_terms) > 1 else first_tid
+            ov_payload: dict[str, Any] = {
+                "evolution_notes": "基于本地摘录复核：准费米能级分裂与开路电压亏损构成太阳电池非辐射复合诊断互补指标。",
+                "term_refinements": {
+                    first_tid: {
+                        "aliases": ["QFLS_opt"],
+                        "usage_boundary": "仅适用于 1.68 eV 宽带隙钙钛矿吸光层在 1-sun AM1.5G 光照下评估内部开路电压极限（不直接等同器件实测 Voc）。",
+                    },
+                },
+            }
+            if second_tid != first_tid:
+                ov_payload["term_refinements"][second_tid] = {"usage_boundary": "在扫描速率 > 50 mV/s 条件下测定。"}
+            if t1_pend:
+                ov_payload["pending_refinements"] = {
+                    t1_pend[0]["term_id"]: {"definition": "违规臆测的待补证定义"}
+                }
+            (t1_wk / "agent_overlay.json").write_text(json.dumps(ov_payload, ensure_ascii=False), encoding="utf-8")
+            p_fin = subprocess.run(
+                [sys.executable, "-B", str(cli_fp), "finalize", "--input", str(t1_src), "--work", str(t1_wk), "--out", str(t1_out), "--autofix"],
+                capture_output=True, text=True, encoding="utf-8", timeout=45, check=False,
+            )
+            assert p_fin.returncode == 0 and len(p_fin.stdout.encode("utf-8")) <= 1500, p_fin.stdout + p_fin.stderr
+            fin_j = json.loads(p_fin.stdout.strip())
+            assert fin_j["ok"] is True and fin_j["signal"] == "DONE_STOP_NOW"
+            assert f"term:{first_tid}" in fin_j["overlay_applied"] and "evolution_notes" in fin_j["overlay_applied"]
+            rb_items = {r["item"] for r in fin_j["overlay_rolled_back"]}
+            if second_tid != first_tid:
+                assert f"term:{second_tid}" in rb_items, fin_j
+            if t1_pend:
+                assert f"pending:{t1_pend[0]['term_id']}" in rb_items, fin_j
+            fin_changes = json.loads((t1_out / "changes.json").read_text(encoding="utf-8"))["changes"]
+            synced_ch = [c for c in fin_changes if c["term_id"] == first_tid and c["action"] == "modify"]
+            assert synced_ch and "QFLS_opt" in synced_ch[0]["after"].get("aliases", []) and "不直接等同器件实测 Voc" in synced_ch[0]["after"].get("usage_boundary", "")
+            fin_sum = (t1_out / "summary.md").read_text(encoding="utf-8")
+            assert "| `" in fin_sum and "非辐射复合诊断互补指标" in fin_sum and "不直接等同器件实测 Voc" in fin_sum
+            results.append({"check": "turn3_overlay_per_item_isolation_and_turn4_finalize", "pass": True})
+
+            # 15. 4-Topology CLI verification (/input/case.json, /input/input.json, Wenyon nested cases/C01, --case/--output)
+            topo_root = root / "topos"
+            # T1: case.json only dir
+            t_case = topo_root / "t_case_dir"
+            _seed_perovskite_corpus(t_case)
+            (t_case / "case.json").write_text(json.dumps({"case_id": "TOPO-CASE", "mode": "build", "domain": "光伏", "subfield": "光伏表征"}, ensure_ascii=False), encoding="utf-8")
+            # T2: input.json only dir
+            t_inp = topo_root / "t_input_dir"
+            _seed_perovskite_corpus(t_inp)
+            (t_inp / "input.json").write_text(json.dumps({"case_id": "TOPO-INPUT", "mode": "build", "domain": "光伏", "subfield": "光伏表征"}, ensure_ascii=False), encoding="utf-8")
+            # T3: Wenyon nested environment/cases/C01/input.json
+            t_nest = topo_root / "t_nested_root"
+            shutil.copytree(t_inp, t_nest / "environment" / "cases" / "C01")
+            for idx_t, (args_t, exp_cid) in enumerate((
+                (["harvest", "--input", str(t_case), "--out", str(topo_root / "o1")], "TOPO-CASE"),
+                (["harvest", "--input", str(t_inp), "--out", str(topo_root / "o2")], "TOPO-INPUT"),
+                (["harvest", "--input", str(t_nest), "--out", str(topo_root / "o3")], "TOPO-INPUT"),
+                (["--case", str(t_case / "case.json"), "--output", str(topo_root / "o4")], "TOPO-CASE"),
+            ), 1):
+                pr = subprocess.run([sys.executable, "-B", str(cli_fp), *args_t], capture_output=True, text=True, encoding="utf-8", timeout=45, check=False)
+                assert pr.returncode == 0, f"topo {idx_t}: {pr.stdout} {pr.stderr}"
+                rj = json.loads((topo_root / f"o{idx_t}" / "result.json").read_text(encoding="utf-8"))
+                assert rj["case_id"] == exp_cid and rj["status"] == "answered"
+                assert 1 <= (topo_root / f"o{idx_t}" / "result.json").stat().st_size <= 18500
+            results.append({"check": "four_topology_cli_verification", "pass": True})
 
     return {"ok": True, "selftest_passed": len(results), "checks": results}

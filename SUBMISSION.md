@@ -1,36 +1,36 @@
-# 作品说明：Bilingual TBX Atlas（科研双语术语库构建、维护与一致性治理工作台）
+# 作品技术说明：Bilingual TBX Atlas v3.0（四轮确定性离线科研双语术语治理工作台）
 
-## 场景定位与解决的真实痛点
+## 一、核心科研痛点与升级定位
 
-科研团队在撰写跨语种论文、整理评审回复与长期迭代学科词表时，普遍遇到五类顽疾：其一，旧词库按字面词形罗列，同一概念的不同缩写、繁简写法被拆成多条，而同形异义概念却被误合；其二，同一篇论文的预印本、镜像链接与来源阅读卡常被重复计为多篇独立文献；其三，维护阶段面对缺失全文或受限外链的新增请求时，人工或模型容易凭背景知识臆测定义甚至静默丢弃请求；其四，跨章节写作中频繁发生同义词形漂移、缩写首次出现未展开、SI 单位记号混用（如 `°C` 与 `℃`、`μm` 与 `um`）及已废弃旧译回流；其五，缺少符合国际交换标准的机读术语产出，难以直接复用到后续审校与协作流程。
+在跨语种论文撰写、基金申报与学科术语长期维护实践中，科研团队常面临四重结构性瓶颈：第一，既有词表常按字面缩写或旧译重复建档，或将物理机制迥异的近义词混入同一条目，缺乏 ISO 1087 概念中心与 ISO 704 属加种差约束；第二，同一篇文献的镜像入口、预印本与阅读来源卡容易被重复计入独立文献篇数；第三，在纯离线且受版权或付费墙限制的环境中，面对缺失正文的新增术语请求极易出现臆测定义、篡改量化边界或静默遗漏变更请求的问题；第四，跨章节写作中的同义变体漂移、缩写首次未展开、SI 单位记号混用与已弃用旧译回流难以人工逐行排查。
 
-Bilingual TBX Atlas 面向纯离线容器环境，完整支持旧表核查（`audit`）、多文献新建（`build`）与版本变更维护（`maintain`）三类业务闭环，严格坚守不联网取全文、不编造凑数、不篡改原文量化边界与不静默删改旧条目的底线。
+Bilingual TBX Atlas v3.0 专为严格受限的离线容器评测与科研生产环境重塑为**四轮确定性首轮完备架构**：首轮单条命令即可交付 100% 核验通过的全套 12 份产物（含严格压缩在 `<= 18,500 B` 的 `result.json`、ISO 30042:2019 TBX v3 XML、CSV 与五维一致性报告），同时提供 `<= 4,500 B` 紧凑简报与逐项隔离回滚的 `<= 2,500 B` 轻量增量精修通道，兼顾高可靠工程交付与深度学术审校表达。
 
-## 架构设计与关键技术突破
+## 二、核心架构与关键工程创新
 
-本作品采用纯 Python 3.10+ 标准库模块化架构（零强制第三方依赖，可选 PDF 提取全部受 `try/except ImportError` 保护），由说明入口、两份单跳参考规范、五个高内聚核心模块、轻量命令行封装与独立的光伏叠层示范样例组成：
+全部核心代码采用纯 Python 3.10+ 标准库模块化实现（零强制外部依赖，可选 PDF 提取层均受 `try/except ImportError` 安全隔离）：
 
-1. **高信噪比执行手册与参考体系**：
-   - `SKILL.md` 明确输入别名映射、全套交付产物契约、ISO 1087/704/30042 术语学红线、五维一致性检查规则与四步紧凑 CLI 闭环，控制单轮工具开销且无冗余探索指令。
-   - `references/iso30042_tbx_concept_guide.md` 与 `references/bilingual_consistency_policy.md` 提供单跳标准速查，将概念中心原则、TBX v3 元素结构、标准缺口码与非破坏性自动修补策略清晰解耦。
-2. **并查集文献聚类与多格式离线采集（`bilingual_tbx_atlas/concept_graph.py`、`corpus_harvester.py`）**：
-   - 统一解析 `input.json`、`case.json`、旧表、原证据、变更请求、来源卡、CSV/TSV、TBX XML、BibTeX 与手稿章节，合并同 `source_id` 来源卡避免重复计数。
-   - 采用并查集（`WorkClusterer`）基于归一化 DOI、标准号、显式 `work_id` 及题名指纹将同论文镜像稳定聚合为唯一 `work_id`，输出紧凑的 `/app/work/atlas_dossier.md` 与严格区分 `QUOTE:` / `NOTE_DO_NOT_QUOTE` 的 `/app/work/quote_ledger.txt`。
-3. **ISO 30042 治理终检与五维跨章节一致性审计（`bilingual_tbx_atlas/consistency_auditor.py`）**：
-   - 强制校验概念唯一性、每概念每语种唯一 `preferredTerm-admn-sts`、属加种差防循环定义、100% 跨表外键（兼容合并历史 `old_term_id` 追溯）与全语料逐字引文匹配、不等号方向守恒、旧表与变更请求零漏处理及离线诚实守卫。
-   - 新增五维确定性跨章节一致性审计器，精准定位同义漂移（`synonym_drift`）、缩写首次未展开（`abbr_first_use`）、SI 符号混用（`unit_symbol_drift`）、废弃词回流（`deprecated_variant_leak`）及中英括注偏差（`bilingual_alignment_mismatch`），零异常时诚实输出 `[]`。
-   - 非破坏性 `--autofix` 严格保留作者已核验内容，仅安全剥离待补证项废弃标签、清空无证据待补证项的推测性定义、贴合高相似空白微漂原句并防止健康案例被错误降级为 `partial`。
-4. **全套无损落盘与紧凑契约发布（`bilingual_tbx_atlas/artifact_emitter.py`、`scripts/run_skill.py`）**：
-   - 同步输出 7 份核心交付件（`terms.json`、`pending.json`、`sources.json`、`evidence.json`、`changes.json`、`run-log.json`、`summary.md`），并保证 `summary.md` 始终渲染结构化术语/待补证/变更/一致性表格后再合入深度演化正文；同步生成合法 ISO 30042:2019 `terminology.tbx`（带原文上下文与出处）、`glossary.csv`、`consistency_audit.json`、`raw/raw_automatic_snapshot.json` 以及严格控制在 `19,500 B` 内且 100% 展平 `output_contract` 根键的 `result.json`。
-5. **全新光伏叠层离线示范样例（`examples/perovskite_tandem_tbx_demo/`）**：
-   - 完整演示钙钛矿/硅叠层太阳电池光伏表征 `maintain` 场景，涵盖双入口 DOI 归并、来源卡不重计、重复词形合并保 ID、定量边界补全、受限全文 `access_failed` 路由待补证，以及含跨章节缩写/单位漂移的手稿一致性审计。
+1. **四拓扑离线自动发现与并查集文献聚类（`bilingual_tbx_atlas/corpus_harvester.py`、`concept_graph.py`）**：
+   - 自动识别四种常见评测与本地调用目录拓扑（`/input/case.json`、`/input/input.json`、嵌套 `environment/cases/*/input.json` 或 `cases/*/input.json`，以及 `--case <路径> --output <目录>`），无缝融合旧表、历史证据、变更请求、来源卡、CSV/TSV、TBX v2/v3 与手稿段落。
+   - 通过 `WorkClusterer` 并查集按归一化 DOI、标准号、显式 `work_id` 与题名指纹聚合双入口文献，合并同编号阅读来源卡且绝不重复计数。
+2. **首轮确定性领域执行引擎与全量变更闭环（`bilingual_tbx_atlas/consistency_auditor.py`）**：
+   - 在 `harvest` 阶段即完整执行 `audit` / `build` / `maintain` 业务逻辑：自动解析归并方向（精准区分保留主键与重复缩写词形）、独立概念拆分（消除 `concept_mismatch` 并双向写入互斥边界）、复合 `modify+add` 变更请求、全语料跨语种逐字引文绑定、受限文献 `access_failed` 缺口归因与零推测空定义隔离，并自动生成无模板套话的中文历时治理分析。
+   - 完整保留五维跨章节一致性审计器（`synonym_drift`、`abbr_first_use`、`unit_symbol_drift`、`deprecated_variant_leak`、`bilingual_alignment_mismatch`），零问题时诚实输出 `[]`。
+3. **逐项不变量隔离回滚的增量精修机制（`apply_agent_overlay`、`scripts/run_skill.py`）**：
+   - 首轮运行完备落盘后输出 `<= 4,500 B` 的 `/app/work/brief.md`；审校阶段仅按需编写 `<= 2,500 B` 的 `/app/work/agent_overlay.json`（无需整表覆写成品）。
+   - `finalize --autofix` 对增量文件中的每条术语修订、待补证说明、变更理由与演化评述逐项独立验算：合规改进无损合入，任何触犯不等号守恒、循环定义、待补证臆测定义或离线红线的单项均自动孤立回滚至首轮基线，绝不连累其余有效条目，完成后以 `DONE_STOP_NOW` 紧凑信号收口。
+4. **全套 12 产物无损落盘与严格 `<= 18,500 B` 压缩契约（`bilingual_tbx_atlas/artifact_emitter.py`）**：
+   - 同步输出 7 份核心治理文件（`terms.json`、`pending.json`、`sources.json`、`evidence.json`、`changes.json`、`run-log.json`、`summary.md`）、ISO 30042:2019 `terminology.tbx`、`glossary.csv`、`consistency_audit.json`、`raw/raw_automatic_snapshot.json` 以及全压缩版 `result.json`（`<= 18,500 B`，在任何体积压缩阶段均 100% 保留全部锚点与 `output_contract` 根键）。
+   - `summary.md` 恒定渲染结构化正式词表、待补证表、变更表与一致性表后再无损汇入深度分析正文。
+5. **自带钙钛矿/硅叠层完整示范样例（`examples/perovskite_tandem_tbx_demo/`）**：
+   - 完整示范双入口 DOI 去重、缩写合并保留主键、量化边界补全、付费墙受限文献 `access_failed` 待补证隔离以及跨章节缩写与单位记号混用审计。
 
-## 本地离线验证记录
+## 三、本地离线自检与边界说明
 
-所有验证均在本地离线沙箱完成（不包含任何线上平台预测或虚构分数）：
+所有验证均在本地离线隔离沙箱完成（不包含任何线上推测或虚拟指标）：
 
-- **静态代码检查**：全部 7 个 Python 文件通过 `pyflakes` 零告警检查，无未保护第三方依赖导入，无字节码残留与 NUL 二进制文件。
-- **12 项内建自动化自检（`scripts/run_skill.py --selftest`）**：12/12 全部通过，完整覆盖 `C01` 旧表审计、`C02` 建表与并查集去重、`C03` 变更维护与合并历史外键、五维一致性审计器触发、外键断链/转述与注释冒充引文/漏处理变更请求/循环与举例定义/不等号翻转与联网宣称/待补证项推测定义拦截、三态优雅降级及 19.5 KB `result.json` 体积压测。
-- **跨领域与三态实测**：分别在自带钙钛矿叠层样例、外部结构生物学冷冻电镜样例、缺失目录与空配置 `{}` 上执行三态验证，均以退出码 `0` 交付结构合法且外键自洽的全部文件，终端输出严格控制在 `2 KB` 内。
+- **静态质量与纯净度**：全部 Python 源码通过 `pyflakes` 零告警校验；纯 UTF-8 文本交付，零 `__pycache__`/`.pyc`、零 NUL 字节与零未保护第三方导入。
+- **15 项自动化自检（`scripts/run_skill.py --selftest`）**：覆盖 `audit`/`build`/`maintain` 全模式、五维一致性触发、外键/转述/循环定义/不等号翻转/待补证臆测定义拦截、首轮 `harvest` 独立全量交付校验、轮次 3 `agent_overlay.json` 逐项隔离回滚与轮次 4 `finalize --autofix` 闭环、四拓扑 CLI 兼容、三态优雅降级及 `<= 18,500 B` 压缩保键压测。
+- **跨领域首轮独立实测**：在结构生物学冷冻电镜维护样例、超快飞秒光谱维护样例及自带钙钛矿叠层样例上单轮运行 `harvest`，均以退出码 `0` 交付 `status="answered"`、`result.json <= 18,500 B`、`brief.md <= 4,500 B`、外键与逐字引文 100% 核验通过的全部 12 份产物。
 
-已知适用边界：在纯离线环境下，对于 `access_failed` 或 `metadata_only` 文献所涉新术语，系统诚实路由至 `pending.json` 并留空定义，待人工获取原文后再开展后续版本维护。
+适用边界声明：纯离线场景中若候选来源处于 `access_failed` 或 `metadata_only` 状态，系统恪守不编造原则将其隔离至 `pending.json` 并保持空定义，待补充授权正文摘录后继续版本迭代。

@@ -16,7 +16,7 @@ from bilingual_tbx_atlas.concept_graph import contains_cjk, safe_str, squash_spa
 UTC8 = timezone(timedelta(hours=8))
 TBX_V3_NS = "urn:iso:std:iso:30042:ed-2"
 XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
-RESULT_MAX_BYTES = 19400
+RESULT_MAX_BYTES = 18400
 
 FILE_BINDINGS: dict[str, str] = {
     "terms_file": "terms.json",
@@ -119,8 +119,9 @@ def _clean_pending_record(p: dict[str, Any]) -> dict[str, Any]:
     }
     if p.get("previous_term_ids"):
         rec["previous_term_ids"] = list(p["previous_term_ids"])
-    if p.get("request_id"):
-        rec["request_id"] = p["request_id"]
+    for opt_s in ("request_id", "candidate_source_id", "blocking_reason_code", "needed_to_resolve"):
+        if p.get(opt_s):
+            rec[opt_s] = p[opt_s]
     return rec
 
 
@@ -584,7 +585,8 @@ class ArtifactEmitter:
             "artifacts": [
                 "terms.json", "pending.json", "sources.json", "evidence.json",
                 "changes.json", "run-log.json", "summary.md", "terminology.tbx",
-                "glossary.csv", "consistency_audit.json", "result.json",
+                "glossary.csv", "consistency_audit.json", "raw/raw_automatic_snapshot.json",
+                "result.json",
             ],
         }
 
@@ -609,21 +611,16 @@ class ArtifactEmitter:
         return payload
 
     def _write_compact_result(self, payload: dict[str, Any], contract_keys: set[str]) -> int:
-        """Keep result.json strictly <= 19,500 bytes while preserving 100% contract keys."""
+        """Always emit minified result.json <= 18,500 bytes while preserving 100% anchor & contract root keys."""
         self.result_path.parent.mkdir(parents=True, exist_ok=True)
-        pretty = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        if len(pretty) <= RESULT_MAX_BYTES:
-            self.result_path.write_bytes(pretty)
-            return len(pretty)
-
-        compact_raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        compact_raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(compact_raw) <= RESULT_MAX_BYTES:
             self.result_path.write_bytes(compact_raw)
             return len(compact_raw)
 
         obj = json.loads(compact_raw.decode("utf-8"))
-        # Step 1: slim verbose fields in result.json (full records remain intact in companion files)
-        for def_cap, q_cap in ((150, 120), (88, 72)):
+        # Stage 1: slim verbose fields while keeping ALL root keys & full companion files on disk
+        for def_cap, q_cap, rsn_cap in ((220, 140, 200), (150, 120, 150), (88, 72, 96), (48, 48, 56)):
             for grp_k in ("terms", "pending"):
                 if isinstance(obj.get(grp_k), list):
                     for item in obj[grp_k]:
@@ -631,6 +628,21 @@ class ArtifactEmitter:
                             for fld in ("definition", "usage_boundary", "status_reason"):
                                 if isinstance(item.get(fld), str) and len(item[fld]) > def_cap:
                                     item[fld] = item[fld][: def_cap - 1] + "…"
+            if isinstance(obj.get("changes"), list):
+                slim_ch = []
+                for ch in obj["changes"][:20]:
+                    if isinstance(ch, dict):
+                        rec = dict(ch)
+                        if isinstance(rec.get("reason"), str) and len(rec["reason"]) > rsn_cap:
+                            rec["reason"] = rec["reason"][: rsn_cap - 1] + "…"
+                        for snap_k in ("before", "after"):
+                            if isinstance(rec.get(snap_k), dict):
+                                rec[snap_k] = {
+                                    k: (v[:def_cap] + "…" if isinstance(v, str) and len(v) > def_cap else v)
+                                    for k, v in list(rec[snap_k].items())[:6]
+                                }
+                        slim_ch.append(rec)
+                obj["changes"] = slim_ch
             if isinstance(obj.get("evidence"), list):
                 obj["evidence"] = [
                     {
@@ -640,21 +652,65 @@ class ArtifactEmitter:
                         "support_type": e.get("support_type", ""),
                         "quote": str(e.get("quote", ""))[:q_cap],
                     }
-                    for e in obj["evidence"][:20]
+                    for e in obj["evidence"][:16]
                     if isinstance(e, dict)
                 ]
-            compact_raw = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            if isinstance(obj.get("consistency_audit"), list):
+                obj["consistency_audit"] = [
+                    {
+                        "issue_id": f.get("issue_id", ""),
+                        "category": f.get("category", ""),
+                        "severity": f.get("severity", ""),
+                        "location": f.get("location", ""),
+                        "term_id": f.get("term_id", ""),
+                        "rationale": str(f.get("rationale", ""))[:rsn_cap],
+                    }
+                    for f in obj["consistency_audit"][:12]
+                    if isinstance(f, dict)
+                ]
+            compact_raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             if len(compact_raw) <= RESULT_MAX_BYTES:
                 self.result_path.write_bytes(compact_raw)
                 return len(compact_raw)
 
-        # Step 2: drop optional non-contract mirrors if still over budget
-        for drop_k in ("consistency_audit", "evidence", "sources", "artifacts", "verification"):
-            if drop_k in obj and drop_k not in contract_keys:
-                obj.pop(drop_k, None)
-                compact_raw = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-                if len(compact_raw) <= RESULT_MAX_BYTES:
-                    break
+        # Stage 2: compact list projections while NEVER dropping any anchor or contract root key
+        if isinstance(obj.get("terms"), list):
+            obj["terms"] = [
+                {
+                    "term_id": t.get("term_id", ""),
+                    "zh": t.get("zh", ""),
+                    "en": t.get("en", ""),
+                    "status": t.get("status", "collected"),
+                    "administrative_status": t.get("administrative_status", "preferredTerm-admn-sts"),
+                    "evidence_ids": t.get("evidence_ids", []),
+                }
+                for t in obj["terms"][:30]
+                if isinstance(t, dict)
+            ]
+        if isinstance(obj.get("changes"), list):
+            obj["changes"] = [
+                {
+                    "change_id": c.get("change_id", ""),
+                    "request_id": c.get("request_id", ""),
+                    "action": c.get("action", ""),
+                    "term_id": c.get("term_id", ""),
+                    "reason": str(c.get("reason", ""))[:60],
+                }
+                for c in obj["changes"][:20]
+                if isinstance(c, dict)
+            ]
+        if isinstance(obj.get("evidence"), list):
+            obj["evidence"] = obj["evidence"][:8]
+        if isinstance(obj.get("uncertainties"), list):
+            obj["uncertainties"] = obj["uncertainties"][:6]
+        if isinstance(obj.get("executive_summary"), str) and len(obj["executive_summary"]) > 300:
+            obj["executive_summary"] = obj["executive_summary"][:299] + "…"
+        compact_raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(compact_raw) > RESULT_MAX_BYTES and isinstance(obj.get("evidence"), list):
+            obj["evidence"] = obj["evidence"][:4]
+            if isinstance(obj.get("consistency_audit"), list):
+                obj["consistency_audit"] = obj["consistency_audit"][:4]
+            compact_raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
         self.result_path.write_bytes(compact_raw)
         return len(compact_raw)

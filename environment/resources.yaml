@@ -1,10 +1,10 @@
 skill:
   name: bilingual-tbx-atlas
-  version: "2.4.0"
+  version: "3.0.0"
 runtime:
   python: ">=3.10"
   network_access: offline_only
-  execution_mode: concept_centric_bilingual_terminology_governance
+  execution_mode: four_turn_deterministic_bilingual_terminology_governance
 dependencies:
   stdlib_required:
     - argparse
