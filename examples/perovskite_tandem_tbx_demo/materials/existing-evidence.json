@@ -1,0 +1,24 @@
+{
+  "evidence": [
+    {
+      "evidence_id": "EV-LEG-01",
+      "term_id": "PV-T01",
+      "source_id": "PV01",
+      "excerpt_id": "PV01-E1",
+      "quote": "Quasi-Fermi level splitting (QFLS) quantifies the internal free-energy limit of open-circuit voltage in a 1.68 eV wide-bandgap perovskite absorber under 1-sun AM1.5G illumination.",
+      "locator": "Section 2.1",
+      "support_type": "definition",
+      "concept_note": "Legacy record referencing QFLS in 1.68 eV perovskite absorber"
+    },
+    {
+      "evidence_id": "EV-LEG-02",
+      "term_id": "PV-T01B",
+      "source_id": "PV02",
+      "excerpt_id": "PV02-E1",
+      "quote": "准费米能级分裂（quasi-Fermi level splitting, QFLS）指稳态光照下光生电子与空穴准费米能级之间的化学势差，用于表征吸光层在无接触提取损失时的理论开路电压上限。",
+      "locator": "第2.1节",
+      "support_type": "bilingual_mapping",
+      "concept_note": "Legacy record for canonical Chinese-English pairing"
+    }
+  ]
+}

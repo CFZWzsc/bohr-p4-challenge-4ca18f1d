@@ -1,0 +1,77 @@
+{
+  "sources": [
+    {
+      "source_id": "PV01",
+      "title": "Quasi-Fermi level splitting and interfacial recombination in monolithic perovskite/silicon tandems",
+      "doi": "10.1038/s41560-demo-2024-118",
+      "year": 2024,
+      "language": "en",
+      "reading_scope": "excerpts_only",
+      "access_status": "available",
+      "excerpts": [
+        {
+          "excerpt_id": "PV01-E1",
+          "locator": "Section 2.1",
+          "quote": "Quasi-Fermi level splitting (QFLS) quantifies the internal free-energy limit of open-circuit voltage in a 1.68 eV wide-bandgap perovskite absorber under 1-sun AM1.5G illumination."
+        },
+        {
+          "excerpt_id": "PV01-E2",
+          "locator": "Section 3.4",
+          "quote": "Ion migration hysteresis stays below 1.5% relative efficiency deviation when J-V curves are swept at scan rates < 50 mV/s at 25 °C."
+        }
+      ]
+    },
+    {
+      "source_id": "PV01_MIRROR",
+      "title": "Quasi-Fermi level splitting and interfacial recombination in monolithic perovskite/silicon tandems",
+      "doi": "10.1038/s41560-demo-2024-118",
+      "year": 2024,
+      "language": "en",
+      "reading_scope": "abstract_only",
+      "access_status": "available",
+      "excerpts": [
+        {
+          "excerpt_id": "PV01M-E1",
+          "locator": "Abstract",
+          "quote": "Self-assembled monolayer passivation suppresses interfacial non-radiative recombination in 30.2% monolithic perovskite/silicon tandems."
+        }
+      ]
+    },
+    {
+      "source_id": "PV02",
+      "title": "钙钛矿/硅叠层太阳电池开路电压亏损与界面复合表征进展",
+      "doi": "10.1360/sc-demo-2025-072",
+      "year": 2025,
+      "language": "zh",
+      "reading_scope": "excerpts_only",
+      "access_status": "available",
+      "excerpts": [
+        {
+          "excerpt_id": "PV02-E1",
+          "locator": "第2.1节",
+          "quote": "准费米能级分裂（quasi-Fermi level splitting, QFLS）指稳态光照下光生电子与空穴准费米能级之间的化学势差，用于表征吸光层在无接触提取损失时的理论开路电压上限。"
+        },
+        {
+          "excerpt_id": "PV02-E2",
+          "locator": "第2.3节",
+          "quote": "开路电压亏损（open-circuit voltage deficit）指半导体光学带隙对应电压与实测器件开路电压之间的差值，用于定量评估辐射与非辐射复合引起的电压损失。"
+        },
+        {
+          "excerpt_id": "PV02-E3",
+          "locator": "第3.2节",
+          "quote": "离子迁移迟滞（ion migration hysteresis）指外加偏压驱动卤化物离子重排导致的正反扫电流-电压曲线偏离，在扫描速率 < 50 mV/s 且 25 °C 条件下可稳定定量测定。"
+        }
+      ]
+    },
+    {
+      "source_id": "PV03_LOCKED",
+      "title": "Hot-carrier thermalization kinetics in lead-halide perovskite absorbers",
+      "doi": "10.1126/sciadv-demo-2025-904",
+      "year": 2025,
+      "language": "en",
+      "reading_scope": "metadata_only",
+      "access_status": "access_failed",
+      "excerpts": []
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "change_requests": [
+    {
+      "request_id": "CR-01",
+      "action": "merge",
+      "description": "合并重复词形 PV-T01 与 PV-T01B：保留稳定 ID PV-T01，首选中文定为“准费米能级分裂”、首选英文定为“quasi-Fermi level splitting”，将“QFLS”收入 aliases，并将旧译“准费米能级劈裂”标明合并去向。"
+    },
+    {
+      "request_id": "CR-02",
+      "action": "modify",
+      "description": "依据 PV01/PV02 完善 PV-T02（离子迁移迟滞）的内涵定义与定量边界（< 50 mV/s, 25 °C, < 1.5%），修复缺失的旧证据关联，并说明 PV01 与 PV01_MIRROR 属于同一篇文献双入口不重复计数。"
+    },
+    {
+      "request_id": "CR-03",
+      "action": "add",
+      "description": "依据 PV02 新增“开路电压亏损（open-circuit voltage deficit）”正式条目并绑定逐字原文引文。"
+    },
+    {
+      "request_id": "CR-04",
+      "action": "add",
+      "description": "尝试新增“热载流子冷却瓶颈（hot-carrier cooling bottleneck）”；若 PV03_LOCKED 无法访问全文且本地无有效定义引文，则转入 pending.json 标注 access_failed 并留空定义。"
+    }
+  ]
+}

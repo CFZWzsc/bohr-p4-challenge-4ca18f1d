@@ -1,0 +1,59 @@
+skill:
+  name: bilingual-tbx-atlas
+  version: "2.4.0"
+runtime:
+  python: ">=3.10"
+  network_access: offline_only
+  execution_mode: concept_centric_bilingual_terminology_governance
+dependencies:
+  stdlib_required:
+    - argparse
+    - collections
+    - contextlib
+    - csv
+    - datetime
+    - difflib
+    - hashlib
+    - io
+    - json
+    - logging
+    - pathlib
+    - re
+    - shutil
+    - subprocess
+    - tempfile
+    - unicodedata
+    - xml.etree.ElementTree
+    - zlib
+  optional_pdf_extractors:
+    - fitz
+    - pypdf
+    - pdftotext
+entry_command: "python3 /skills/weekly-skill/scripts/run_skill.py"
+inputs:
+  expected_dir: "/input"
+  supported_formats:
+    - json
+    - md
+    - txt
+    - csv
+    - tsv
+    - tbx
+    - bib
+    - pdf
+outputs:
+  work_dir: "/app/work"
+  output_dir: "/app/output"
+  artifacts:
+    - terms.json
+    - pending.json
+    - sources.json
+    - evidence.json
+    - changes.json
+    - run-log.json
+    - summary.md
+    - terminology.tbx
+    - glossary.csv
+    - consistency_audit.json
+    - raw/raw_automatic_snapshot.json
+    - result.json

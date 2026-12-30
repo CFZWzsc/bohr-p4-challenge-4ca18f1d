@@ -1,0 +1,20 @@
+{
+  "schema_version": "writing25-input@1.0",
+  "case_id": "DEMO-PVTANDEM-C03",
+  "title": "钙钛矿/硅叠层太阳电池光伏表征中英术语维护示范样例",
+  "mode": "maintain",
+  "domain": "新能源与光伏物理",
+  "subfield": "钙钛矿/硅叠层太阳电池光电表征",
+  "scope": [
+    "准费米能级与电压极限",
+    "离子迁移与迟滞表征",
+    "非辐射复合与开路电压亏损"
+  ],
+  "target_term_count": 4,
+  "quantity_policy": "数量目标仅作范围上限，严禁编造或凑数；缺全文支持条目依规转入待补证表。",
+  "network_policy": "offline_materials_only",
+  "source_index": "materials/sources.json",
+  "existing_library": "materials/existing-library.json",
+  "evidence_file": "materials/existing-evidence.json",
+  "change_requests": "materials/change-requests.json"
+}

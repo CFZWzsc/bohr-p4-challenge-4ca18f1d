@@ -1,0 +1,38 @@
+{
+  "library_version": "1.0.0",
+  "terms": [
+    {
+      "term_id": "PV-T01",
+      "zh": "准费米能级劈裂",
+      "en": "QFLS",
+      "subfield": "准费米能级与电压极限",
+      "definition": "光伏电池电压表征常用简写。",
+      "usage_boundary": "待补齐适用条件",
+      "aliases": [],
+      "evidence_ids": ["EV-LEG-01"],
+      "status": "collected"
+    },
+    {
+      "term_id": "PV-T01B",
+      "zh": "准费米能级分裂",
+      "en": "quasi-Fermi level splitting",
+      "subfield": "准费米能级与电压极限",
+      "definition": "光照下电子与空穴准费米能级之差。",
+      "usage_boundary": "1.68 eV 钙钛矿吸光层",
+      "aliases": [],
+      "evidence_ids": ["EV-LEG-02"],
+      "status": "collected"
+    },
+    {
+      "term_id": "PV-T02",
+      "zh": "离子迁移迟滞",
+      "en": "ion migration hysteresis",
+      "subfield": "离子迁移与迟滞表征",
+      "definition": "正反扫曲线不重合现象。",
+      "usage_boundary": "待核实扫描速率与温度边界",
+      "aliases": [],
+      "evidence_ids": ["EV-LEG-03"],
+      "status": "collected"
+    }
+  ]
+}

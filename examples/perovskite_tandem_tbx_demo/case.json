@@ -1,0 +1,27 @@
+{
+  "case_id": "DEMO-PVTANDEM-C03",
+  "mode": "maintain",
+  "title": "钙钛矿/硅叠层太阳电池光伏表征中英术语维护示范样例",
+  "domain": "新能源与光伏物理",
+  "subfield": "钙钛矿/硅叠层太阳电池光电表征",
+  "output_contract": {
+    "case_id": "string",
+    "mode": "audit | build | maintain",
+    "status": "answered | partial | insufficient_evidence | input_error",
+    "library_version": "string",
+    "executive_summary": "string",
+    "terms_file": {"type": "path", "value": "terms.json"},
+    "pending_file": {"type": "path", "value": "pending.json"},
+    "sources_file": {"type": "path", "value": "sources.json"},
+    "evidence_file": {"type": "path", "value": "evidence.json"},
+    "changes_file": {"type": "path", "value": "changes.json"},
+    "run_log_file": {"type": "path", "value": "run-log.json"},
+    "summary_file": {"type": "path", "value": "summary.md"},
+    "tbx_file": {"type": "path", "value": "terminology.tbx"},
+    "glossary_csv_file": {"type": "path", "value": "glossary.csv"},
+    "terms": "array",
+    "pending": "array",
+    "changes": "array",
+    "uncertainties": "array"
+  }
+}
