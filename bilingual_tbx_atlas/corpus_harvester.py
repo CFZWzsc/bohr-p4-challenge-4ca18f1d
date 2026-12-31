@@ -860,9 +860,9 @@ class CorpusHarvester:
         cls,
         state: Mapping[str, Any],
         work_dir: Path,
-        max_chunk_bytes: int = 5750,
+        max_chunk_bytes: int = 5850,
     ) -> dict[str, Any]:
-        """Write /app/work/atlas_index.md + /app/work/atlas_chunk_01..NN.md, strictly <= 6,000 B each, ZERO truncated excerpts."""
+        """Write /app/work/atlas_index.md + /app/work/atlas_chunk_01..NN.md, strictly <= 6,000 B & <= 6,000 chars each."""
         work_dir.mkdir(parents=True, exist_ok=True)
         for stale in work_dir.glob("atlas_chunk_*.md"):
             try:
@@ -873,16 +873,17 @@ class CorpusHarvester:
         meta = state["case_meta"]
         ws = state["work_stats"]
         index_fp = work_dir / "atlas_index.md"
+        index_vpath = f"/app/work/{index_fp.name}"
 
         if state.get("degraded"):
             deg_status = "input_error" if state.get("input_missing") else "insufficient_evidence"
             idx_txt = (
                 f"# Bilingual TBX Atlas Index (`{meta['case_id']}` | DEGRADED=`{deg_status}`)\n\n"
                 f"- **Degraded Reason**: `{'; '.join(state.get('missing_materials') or []) or 'empty input'}`\n"
-                f"- **Next Step**: Already finalized honestly with `{deg_status}`; STOP immediately.\n"
+                f"- **Next Step**: Already finalized honestly with `{deg_status}`; stop immediately.\n"
             )
             index_fp.write_text(idx_txt, encoding="utf-8")
-            return {"index_path": str(index_fp), "index_bytes": cls._utf8_len(idx_txt), "chunks": []}
+            return {"index_path": index_vpath, "index_bytes": cls._utf8_len(idx_txt), "index_chars": len(idx_txt), "chunks": []}
 
         # Build atomic zero-truncation content blocks for atlas_chunk_01..NN.md
         blocks: list[tuple[str, str]] = []
@@ -971,7 +972,7 @@ class CorpusHarvester:
                 quants = mine_quant_tokens(ex["quote"])
                 q_tag = f" | quants={quants}" if quants else ""
                 s_lines.append(
-                    f"- **EXCERPT_ID**: `{ex['excerpt_id']}` | **SOURCE_ID**: `{src['source_id']}` | **LOCATOR**: `{ex.get('locator') or 'excerpt'}`{q_tag}\n"
+                    f"- `{ex['excerpt_id']}` | loc=`{ex.get('locator') or 'excerpt'}`{q_tag}\n"
                     f"  - QUOTE: {ex['quote']}"
                 )
                 if ex.get("context_note"):
@@ -1016,8 +1017,9 @@ class CorpusHarvester:
                     sec_tags.append(lbl)
             chunk_records.append({
                 "file": ch_fp.name,
-                "path": str(ch_fp),
+                "path": f"/app/work/{ch_fp.name}",
                 "bytes": cls._utf8_len(full_txt),
+                "chars": len(full_txt),
                 "sections": sec_tags,
             })
 
@@ -1080,7 +1082,7 @@ class CorpusHarvester:
         idx_lines.append("")
 
         manifest_lines = [
-            "## 5. Dossier Chunks (Read ALL in Parallel in Turn 2)",
+            "## 5. Dossier Chunks (Step 2 Reading Inventory)",
             "| Chunk File | Bytes | Contents |",
             "|---|---|---|",
         ]
@@ -1088,12 +1090,13 @@ class CorpusHarvester:
             manifest_lines.append(f"| `/app/work/{cr['file']}` | `{cr['bytes']} B` | `{', '.join(cr['sections'][:6])}` |")
         manifest_lines.extend([
             "",
-            "## 6. Fast Split-Turn Execution Protocol (Write Each File STRICTLY ONCE — Zero Rewrite Loops!)",
-            "1. **Turn 2**: Call `read_file` in parallel on ALL `/app/work/atlas_chunk_*.md` files above.",
-            "2. **Turn 3A-1**: Call `write_file` ONCE (`<= 6,500 B`, **minified single-line JSON, NO indentation**) to `/app/work/atlas_terms.json` with `library_version`, `executive_summary`, `terms[]` (short attested `aliases` <= 4 words only), `pending[]` (`definition: \"\"` & NO `administrative_status` + 5 gap codes), `uncertainties[]`, `contract_overrides`.",
-            "3. **Turn 3A-2**: Call `write_file` ONCE (`<= 6,500 B`, **minified single-line JSON, NO indentation**) to `/app/work/atlas_evidence_changes.json` with `evidence[]` (**OMIT `quote` & `locator` — `finalize` deterministically hydrates 100% verbatim `quote` & `locator` from `excerpt_id`!** Preserve valid legacy `evidence_id`s & use `EV-NEW-01`.. for new ones) + `changes[]` (100% `request_id`/`term_id` coverage).",
-            "4. **Turn 3B**: Call `write_file` ONCE (`<= 8,500 B`) to `/app/work/atlas_evolution_report.md` with deep cross-document concept evolution, synonym-cluster disambiguation, `work_id` dedup analysis, and quantitative boundary reconciliation.",
-            "5. **Turn 4**: Run `python3 /skills/weekly-skill/scripts/run_skill.py finalize --input /input --work /app/work --out /app/output --autofix` and STOP immediately on `DONE_STOP_NOW`.",
+            "## 6. Fast 3-Step Enrichment & Finalization",
+            "- **Baseline Ready**: All 12 deliverables (`status=\"answered\"`) are already written under `/app/output/`.",
+            "- **Enrichment (`<= 8.5 KB` per file, write in parallel)**:",
+            "  1. `/app/work/atlas_terms.json`: `library_version`, `executive_summary`, `terms[]` (attested `aliases` <= 4 words), `pending[]` (`definition: \"\"`, no `administrative_status`, 1 of 5 gap codes), `uncertainties[]`, `contract_overrides`.",
+            "  2. `/app/work/atlas_evidence_changes.json`: `evidence[]` (omit `quote` & `locator` for deterministic `excerpt_id` hydration; preserve valid legacy `evidence_id`s and name new items `EV-NEW-01`..), `changes[]` (100% `request_id` & legacy `term_id` coverage).",
+            "  3. `/app/work/atlas_evolution_report.md`: concise Chinese academic synthesis (concept evolution, synonym/polysemy boundaries, `work_id` dedup, quantitative bounds & pending gap impact; omit `/app/work/*` filenames).",
+            "- **Finalize**: Run `python3 /skills/weekly-skill/scripts/run_skill.py finalize --input /input --work /app/work --out /app/output --autofix` and stop immediately on `DONE_STOP_NOW`.",
         ])
 
         tail_txt = "\n".join(manifest_lines).strip() + "\n"
@@ -1107,7 +1110,8 @@ class CorpusHarvester:
             idx_full = idx_full.encode("utf-8")[: max_chunk_bytes - 4].decode("utf-8", errors="ignore").rstrip() + "\n"
         index_fp.write_text(idx_full, encoding="utf-8")
         return {
-            "index_path": str(index_fp),
+            "index_path": index_vpath,
             "index_bytes": cls._utf8_len(idx_full),
+            "index_chars": len(idx_full),
             "chunks": chunk_records,
         }

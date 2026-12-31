@@ -1,6 +1,7 @@
 """Built-in 15-check offline verification suite for Bilingual TBX Atlas."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -364,9 +365,19 @@ def run_verification_suite(pkg_root: Path | None = None) -> dict[str, Any]:
         assert "\n" not in bloat_res_raw and anchor_keys <= set(bloat_obj.keys())
         results.append({"check": "result_compaction_18500b_minified_anchor_superset", "pass": True})
 
-        # 13. Turn-1 harvest non-terminal partial staging + chunked <=6KB dossiers with ZERO truncated excerpts
+        # 13. Turn-1 harvest standalone (0 LLM turns): complete 12-file 'answered' output + <=6KB dossiers + zero scratch leaks
         cli_fp = (pkg_root / "scripts" / "run_skill.py") if pkg_root else None
         if cli_fp and cli_fp.is_file():
+            req_companions = (
+                "terms.json", "pending.json", "sources.json", "evidence.json", "changes.json",
+                "run-log.json", "terminology.tbx", "glossary.csv", "consistency_audit.json",
+                "summary.md", "raw/raw_automatic_snapshot.json", "result.json",
+            )
+            forbidden_scratch = (
+                "/app/work/", "atlas_evolution_report.md", "atlas_terms_payload.json",
+                "atlas_terms.json", "atlas_evidence_changes.json", "atlas_index.md",
+                "atlas_chunk_", "atlas_state.json", "atlas_baseline.json",
+            )
             t1_src = (pkg_root / "examples" / "perovskite_tandem_tbx_demo") if (pkg_root and (pkg_root / "examples" / "perovskite_tandem_tbx_demo").is_dir()) else c3_in
             t1_wk, t1_out = root / "t1_wk", root / "t1_out"
             p_harv = subprocess.run(
@@ -375,19 +386,39 @@ def run_verification_suite(pkg_root: Path | None = None) -> dict[str, Any]:
             )
             assert p_harv.returncode == 0 and len(p_harv.stdout.encode("utf-8")) <= 1500, p_harv.stdout + p_harv.stderr
             harv_j = json.loads(p_harv.stdout.strip())
-            assert harv_j["ok"] is True and harv_j["stage"] == "harvest" and harv_j["status"] == "partial", harv_j
-            t1_stg = json.loads((t1_out / "result.json").read_text(encoding="utf-8"))
-            assert t1_stg["status"] == "partial" and (t1_wk / "atlas_state.json").is_file() and (t1_wk / "atlas_baseline.json").is_file()
+            assert harv_j["ok"] is True and harv_j["stage"] == "harvest" and harv_j["status"] == "answered", harv_j
+            assert harv_j.get("baseline_complete") is True
+            assert harv_j["index"] == "/app/work/atlas_index.md"
+            assert all(cp.startswith("/app/work/") for cp in harv_j.get("chunks") or [])
+            assert "atlas_state.json" not in p_harv.stdout and "atlas_baseline.json" not in p_harv.stdout
+            assert all((t1_out / rel).is_file() for rel in req_companions)
+            t1_res = json.loads((t1_out / "result.json").read_text(encoding="utf-8"))
+            assert t1_res["status"] == "answered" and 100 <= (t1_out / "result.json").stat().st_size <= 18500
+            assert anchor_keys <= set(t1_res.keys())
+            assert (t1_wk / "atlas_state.json").is_file() and (t1_wk / "atlas_baseline.json").is_file()
+            # Verify Turn-1 standalone baseline preserves legacy EV-LEG IDs, work_id dedup, empty pending definitions & zero scratch leaks
+            t1_ev_ids = {e["evidence_id"] for e in json.loads((t1_out / "evidence.json").read_text(encoding="utf-8"))["evidence"]}
+            assert "EV-LEG-01" in t1_ev_ids and "EV-LEG-02" in t1_ev_ids, t1_ev_ids
+            t1_srcs = json.loads((t1_out / "sources.json").read_text(encoding="utf-8"))["sources"]
+            assert len({s["work_id"] for s in t1_srcs}) < len(t1_srcs)
+            t1_pend = json.loads((t1_out / "pending.json").read_text(encoding="utf-8"))["terms"]
+            assert len(t1_pend) >= 1 and all(p["definition"] == "" and "administrative_status" not in p for p in t1_pend)
+            for out_fp in sorted(t1_out.rglob("*")):
+                if out_fp.is_file():
+                    otxt = out_fp.read_text(encoding="utf-8", errors="replace")
+                    for bad_s in forbidden_scratch:
+                        assert bad_s not in otxt, f"Turn-1 leaked scratch ref '{bad_s}' in {out_fp.name}"
             idx_fp = t1_wk / "atlas_index.md"
             chunk_fps = sorted(t1_wk.glob("atlas_chunk_*.md"))
-            assert idx_fp.is_file() and idx_fp.stat().st_size <= 6000 and len(chunk_fps) >= 1
-            assert all(cf.stat().st_size <= 6000 for cf in chunk_fps)
+            assert idx_fp.is_file() and idx_fp.stat().st_size <= 6000 and len(idx_fp.read_text(encoding="utf-8")) <= 7000
+            assert len(chunk_fps) >= 1 and len(chunk_fps) <= 2
+            assert all(cf.stat().st_size <= 6000 and len(cf.read_text(encoding="utf-8")) <= 7000 for cf in chunk_fps)
             all_chunk_txt = "\n".join(cf.read_text(encoding="utf-8") for cf in chunk_fps)
             assert "PV01-E1" in all_chunk_txt and "PV02-E1" in all_chunk_txt and "CR-01" in all_chunk_txt
-            results.append({"check": "turn1_harvest_partial_staging_and_chunked_dossiers", "pass": True})
+            results.append({"check": "turn1_harvest_complete_answered_12files_and_dossiers", "pass": True})
 
-            # 14. Split Turn-3A (atlas_terms.json + atlas_evidence_changes.json with excerpt_id quote/locator hydration,
-            #     legacy EV-LEG-01/02 preservation, alias hygiene) + Turn-3B report -> Turn-4 finalize --autofix + ZERO /app/work/ leak!
+            # 14. Step-2 enrichment (standard indented JSON <= 10.5KB: atlas_terms.json + atlas_evidence_changes.json
+            #     with excerpt_id quote/locator hydration, legacy EV-LEG-01/02 preservation, alias hygiene) + report -> Step-3 finalize --autofix
             t3_terms_obj = {
                 "library_version": "1.1.0",
                 "executive_summary": "完成钙钛矿/硅叠层光伏术语维护：归并 PV-T01/PV-T01B，补全 PV-T02 边界并新增 PV-T03，受限来源 PV03_LOCKED 诚实转待补证。",
@@ -449,8 +480,8 @@ def run_verification_suite(pkg_root: Path | None = None) -> dict[str, Any]:
                 "uncertainties": [{"kind": "offline_scope", "detail": "严格基于离线本地材料完成核验。"}],
                 "contract_overrides": {},
             }
-            # Split Turn-3A-2: OMIT quote & locator on most evidence[] entries to verify deterministic excerpt_id hydration!
-            # Also deliberately renumber EV-LEG-01 -> EV-RENUM-01 to verify automatic legacy evidence_id restoration!
+            # Step-2 evidence/changes enrichment: OMIT quote & locator on most entries to verify deterministic excerpt_id hydration
+            # Also deliberately renumber EV-LEG-01 -> EV-RENUM-01 to verify automatic legacy evidence_id restoration
             t3_ev_ch_obj = {
                 "evidence": [
                     {
@@ -482,7 +513,7 @@ def run_verification_suite(pkg_root: Path | None = None) -> dict[str, Any]:
                         "term_id": "PV-T02",
                         "source_id": "PV02",
                         "excerpt_id": "PV02-E3",
-                        # Slightly imperfect quote (missing one char, NOT a verbatim substring, sim~0.98) to exercise >=0.78 auto-snap!
+                        # Slightly imperfect quote (missing one char, sim~0.98) to exercise >=0.78 auto-snap
                         "quote": "离子迁移迟滞（ion migration hysteresis）指外加偏压驱动卤化物离子重排导致的正反扫电流-电压曲线偏离，在扫描速率 < 50 mV/s 且 25 °C 条件可稳定定量测定。",
                         "support_type": "bilingual_mapping",
                         "concept_note": "Near-verbatim snap check",
@@ -496,7 +527,7 @@ def run_verification_suite(pkg_root: Path | None = None) -> dict[str, Any]:
                         "concept_note": "Hydrated verbatim from PV02-E2",
                     },
                 ],
-                # Deliberately omit CR-04 to test deterministic backfill of omitted request_id!
+                # Deliberately omit CR-04 to test deterministic backfill of omitted request_id
                 "changes": [
                     {
                         "change_id": "CHG-01",
@@ -542,10 +573,11 @@ def run_verification_suite(pkg_root: Path | None = None) -> dict[str, Any]:
             terms_fp = t1_wk / "atlas_terms.json"
             ev_ch_fp = t1_wk / "atlas_evidence_changes.json"
             report_fp = t1_wk / "atlas_evolution_report.md"
-            terms_fp.write_text(json.dumps(t3_terms_obj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-            ev_ch_fp.write_text(json.dumps(t3_ev_ch_obj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            # Write standard pretty-printed JSON to verify no single-line formatting constraint is required
+            terms_fp.write_text(json.dumps(t3_terms_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            ev_ch_fp.write_text(json.dumps(t3_ev_ch_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             report_fp.write_text(t3_report, encoding="utf-8")
-            assert terms_fp.stat().st_size <= 6500 and ev_ch_fp.stat().st_size <= 6500 and report_fp.stat().st_size <= 8500
+            assert terms_fp.stat().st_size <= 10500 and ev_ch_fp.stat().st_size <= 10500 and report_fp.stat().st_size <= 10500
 
             p_fin = subprocess.run(
                 [sys.executable, "-B", str(cli_fp), "finalize", "--input", str(t1_src), "--work", str(t1_wk), "--out", str(t1_out), "--autofix"],
@@ -553,13 +585,8 @@ def run_verification_suite(pkg_root: Path | None = None) -> dict[str, Any]:
             )
             assert p_fin.returncode == 0 and len(p_fin.stdout.encode("utf-8")) <= 1500, p_fin.stdout + p_fin.stderr
             fin_j = json.loads(p_fin.stdout.strip())
-            req_companions = (
-                "terms.json", "pending.json", "sources.json", "evidence.json", "changes.json",
-                "run-log.json", "terminology.tbx", "glossary.csv", "consistency_audit.json",
-                "summary.md", "raw/raw_automatic_snapshot.json", "result.json",
-            )
-            assert fin_j["ok"] is True and fin_j["signal"] == "DONE_STOP_NOW" and fin_j["status"] == "answered", fin_j
-            assert fin_j["payload_origin"] == "llm_turn3a_reconciled" and fin_j["report_origin"] == "llm_turn3b_report"
+            assert fin_j["ok"] is True and fin_j.get("verified_all") is True and fin_j["signal"] == "DONE_STOP_NOW" and fin_j["status"] == "answered", fin_j
+            assert fin_j["payload_origin"] == "llm_enrichment_reconciled" and fin_j["report_origin"] == "llm_enrichment_report"
             assert all((t1_out / rel).is_file() for rel in req_companions)
             fin_res = json.loads((t1_out / "result.json").read_text(encoding="utf-8"))
             assert fin_res["status"] == "answered" and 100 <= (t1_out / "result.json").stat().st_size <= 18500
@@ -579,12 +606,6 @@ def run_verification_suite(pkg_root: Path | None = None) -> dict[str, Any]:
             assert any("CR-04" in p.get("request_id", "") or "CR-04" in p.get("status_reason", "") for p in fin_pend)
             fin_sum = (t1_out / "summary.md").read_text(encoding="utf-8")
             assert "互补评估体系" in fin_sum and "TBD" not in fin_sum and ": None" not in fin_sum
-            # Verify ZERO leaked internal /app/work/ scratch filenames ANYWHERE under /app/output/**!
-            forbidden_scratch = (
-                "/app/work/", "atlas_evolution_report.md", "atlas_terms_payload.json",
-                "atlas_terms.json", "atlas_evidence_changes.json", "atlas_index.md",
-                "atlas_chunk_", "atlas_state.json", "atlas_baseline.json",
-            )
             for out_fp in sorted(t1_out.rglob("*")):
                 if out_fp.is_file():
                     otxt = out_fp.read_text(encoding="utf-8", errors="replace")
@@ -592,9 +613,9 @@ def run_verification_suite(pkg_root: Path | None = None) -> dict[str, Any]:
                         assert bad_s not in otxt, f"Leaked scratch ref '{bad_s}' in {out_fp.name}"
             raw_snap_j = json.loads((t1_out / "raw" / "raw_automatic_snapshot.json").read_text(encoding="utf-8"))
             assert raw_snap_j.get("snapshot_stage") == "pre_autofix_llm_draft" and raw_snap_j.get("input_files_sha256")
-            results.append({"check": "turn3ab_split_llm_hydration_legacy_ev_and_zero_scratch_leak", "pass": True})
+            results.append({"check": "step2_enrichment_hydration_legacy_ev_and_zero_scratch_leak", "pass": True})
 
-            # 15. 4-Topology CLI verification + top-level try/except exit-0 resilience on corrupt Turn-3A JSON
+            # 15. 4-Topology CLI + Lossless finalize --autofix fallback (missing / empty / malformed Step-2 enrichment)
             topo_root = root / "topos"
             t_case = topo_root / "t_case_dir"
             _seed_perovskite_corpus(t_case)
@@ -615,13 +636,54 @@ def run_verification_suite(pkg_root: Path | None = None) -> dict[str, Any]:
                 rj = json.loads((topo_root / f"o{idx_t}" / "result.json").read_text(encoding="utf-8"))
                 assert rj["case_id"] == exp_cid and rj["status"] == "answered"
                 assert 100 <= (topo_root / f"o{idx_t}" / "result.json").stat().st_size <= 18500
-            # Corrupt Turn-3A JSON must NEVER crash or exit non-zero
-            bad_wk, bad_out = topo_root / "bad_wk", topo_root / "bad_out"
-            subprocess.run([sys.executable, "-B", str(cli_fp), "harvest", "--input", str(t_case), "--work", str(bad_wk), "--out", str(bad_out)], capture_output=True, timeout=45, check=False)
-            (bad_wk / "atlas_terms_payload.json").write_text("{corrupt json", encoding="utf-8")
-            p_bad = subprocess.run([sys.executable, "-B", str(cli_fp), "finalize", "--input", str(t_case), "--work", str(bad_wk), "--out", str(bad_out), "--autofix"], capture_output=True, text=True, encoding="utf-8", timeout=45, check=False)
-            assert p_bad.returncode == 0 and json.loads(p_bad.stdout.strip())["signal"] == "DONE_STOP_NOW"
-            assert json.loads((bad_out / "result.json").read_text(encoding="utf-8"))["status"] == "answered"
-            results.append({"check": "four_topology_cli_and_exit0_resilience", "pass": True})
+
+            def _snapshot_hashes(d: Path) -> dict[str, str]:
+                return {
+                    rel: hashlib.sha256((d / rel).read_bytes()).hexdigest()
+                    for rel in req_companions
+                }
+
+            # Verify lossless finalize --autofix preserves Turn-1's 12 'answered' files bit-for-bit on missing, empty, & malformed enrichment
+            fb_wk, fb_out = topo_root / "fb_wk", topo_root / "fb_out"
+            p_fb0 = subprocess.run(
+                [sys.executable, "-B", str(cli_fp), "harvest", "--input", str(t1_src), "--work", str(fb_wk), "--out", str(fb_out)],
+                capture_output=True, text=True, encoding="utf-8", timeout=45, check=False,
+            )
+            assert p_fb0.returncode == 0 and json.loads(p_fb0.stdout.strip())["status"] == "answered"
+            turn1_hashes = _snapshot_hashes(fb_out)
+
+            # (a) Missing Step-2 enrichment files
+            p_miss = subprocess.run(
+                [sys.executable, "-B", str(cli_fp), "finalize", "--input", str(t1_src), "--work", str(fb_wk), "--out", str(fb_out), "--autofix"],
+                capture_output=True, text=True, encoding="utf-8", timeout=45, check=False,
+            )
+            miss_j = json.loads(p_miss.stdout.strip())
+            assert p_miss.returncode == 0 and miss_j.get("verified_all") is True and miss_j["signal"] == "DONE_STOP_NOW" and miss_j["status"] == "answered" and miss_j.get("lossless_fallback") is True
+            assert _snapshot_hashes(fb_out) == turn1_hashes
+
+            # (b) Empty Step-2 enrichment files
+            (fb_wk / "atlas_terms.json").write_text("", encoding="utf-8")
+            (fb_wk / "atlas_evidence_changes.json").write_text("{}", encoding="utf-8")
+            (fb_wk / "atlas_evolution_report.md").write_text("   \n", encoding="utf-8")
+            p_emp = subprocess.run(
+                [sys.executable, "-B", str(cli_fp), "finalize", "--input", str(t1_src), "--work", str(fb_wk), "--out", str(fb_out), "--autofix"],
+                capture_output=True, text=True, encoding="utf-8", timeout=45, check=False,
+            )
+            emp_j = json.loads(p_emp.stdout.strip())
+            assert p_emp.returncode == 0 and emp_j.get("verified_all") is True and emp_j["signal"] == "DONE_STOP_NOW" and emp_j["status"] == "answered" and emp_j.get("lossless_fallback") is True
+            assert _snapshot_hashes(fb_out) == turn1_hashes
+
+            # (c) Malformed Step-2 enrichment JSON
+            (fb_wk / "atlas_terms.json").write_text("{corrupt json", encoding="utf-8")
+            (fb_wk / "atlas_evidence_changes.json").unlink()
+            (fb_wk / "atlas_evolution_report.md").unlink()
+            p_bad = subprocess.run(
+                [sys.executable, "-B", str(cli_fp), "finalize", "--input", str(t1_src), "--work", str(fb_wk), "--out", str(fb_out), "--autofix"],
+                capture_output=True, text=True, encoding="utf-8", timeout=45, check=False,
+            )
+            bad_j = json.loads(p_bad.stdout.strip())
+            assert p_bad.returncode == 0 and bad_j.get("verified_all") is True and bad_j["signal"] == "DONE_STOP_NOW" and bad_j["status"] == "answered" and bad_j.get("lossless_fallback") is True
+            assert _snapshot_hashes(fb_out) == turn1_hashes
+            results.append({"check": "four_topology_cli_and_lossless_finalize_fallback", "pass": True})
 
     return {"ok": True, "selftest_passed": len(results), "checks": results}

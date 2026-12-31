@@ -16,7 +16,7 @@
 - `audit`/`maintain` 模式下须保留 `existing-evidence.json` 中的有效旧 `evidence_id`（如 `EV-OLD-01`），仅剔除悬空失效旧编号，新增证据按 `EV-NEW-01`、`EV-NEW-02` 顺编。
 - `pending.json` 的 `status_reason` 必须明确包含五类标准缺口码之一：`missing`、`unread`、`access_failed`、`concept_mismatch`、`ambiguous_request`，且无证据条目 `definition` 必为空 `""` 并严禁附加 `administrative_status`。
 
-## 3. Paradigm-1 分写推理、`excerpt_id` 引文注入与产物契约
+## 3. 三步首步完备架构、`excerpt_id` 引文注入与无损产物契约
 
-- **分片建档 + 双压缩 JSON 分写 + 确定性注入终检**：轮次 1（`harvest`）输出零截断分片档案（`/app/work/atlas_index.md` 与 `/app/work/atlas_chunk_01..NN.md`，每片 `<= 6,000 B`）及阶段性 `status="partial"`；轮次 3A 拆分为两份单行压缩 JSON：`/app/work/atlas_terms.json`（`<= 6.5 KB`）与 `/app/work/atlas_evidence_changes.json`（`<= 6.5 KB`，省略 `quote`/`locator` 由终检器按 `excerpt_id` 自动注入 100% 逐字原文），轮次 3B 产出 `/app/work/atlas_evolution_report.md`（`<= 8.5 KB`）；轮次 4（`finalize --autofix`）保留模型主干成果并自动注入引文、延续有效旧 `evidence_id`、清洗过长非别名短语、对齐近逐字引文、修复翻转不等号并回填漏记变更请求，恒以退出码 `0` 升级至终态 `status="answered"`。
-- **磁盘完整 + 零草稿泄露 + `result.json` 控长**：磁盘落盘 12 份标准产物（含 `raw/raw_automatic_snapshot.json` 与 `run-log.json` 中的离线输入 `input_files_sha256` 及 `source_card_paths` 溯源），所有交付件严禁泄露任何 `/app/work/*` 内部文件名；`result.json` 始终单行压缩 `<= 18,500 B` 且 100% 保留锚点与 `output_contract` 全键。
+- **首步完备 + 可选精炼 + 无损终检**：步骤 1（`harvest`）输出零截断分片档案（`/app/work/atlas_index.md` 与 `/app/work/atlas_chunk_01..NN.md`，每片 `<= 6,000 B`）并同步完成全部 12 份终态 `"answered"` 基线产物落盘；步骤 2 按需写入 `/app/work/atlas_terms.json`、`/app/work/atlas_evidence_changes.json`（省略 `quote`/`locator` 由终检器按 `excerpt_id` 自动注入 100% 逐字原文）与 `/app/work/atlas_evolution_report.md`（每文件 `<= 10.5 KB`，兼容标准缩进与紧凑 JSON）；步骤 3（`finalize --autofix`）无损融合合法精炼成果并执行引文注入、有效旧 `evidence_id` 延续、过长非别名清洗、近逐字引文对齐、翻转不等号修复与遗漏变更回填，若步骤 2 文件缺失/为空/异常则逐字节保留步骤 1 的 12 份 `"answered"` 产物并恒以退出码 `0` 收口。
+- **磁盘完整 + 零草稿泄露 + `result.json` 控长**：磁盘落盘 12 份标准产物（含 `raw/raw_automatic_snapshot.json` 与 `run-log.json` 中的离线输入 `input_files_sha256` 及 `source_card_paths` 溯源），所有交付件零 `/app/work/*` 内部文件名泄露；`result.json` 始终紧凑控制于 `<= 18,500 B` 且 100% 保留锚点与 `output_contract` 全键。

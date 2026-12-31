@@ -315,56 +315,6 @@ class ArtifactEmitter:
         self.out_dir = out_dir
         self.result_path = result_path or (out_dir / "result.json")
 
-    def emit_staging_result(
-        self,
-        state: dict[str, Any],
-        manifest: Mapping[str, Any],
-        started_at: str,
-    ) -> dict[str, Any]:
-        """Write a non-terminal Turn-1 staging result.json with status='partial' awaiting Turn-3A/3B & Turn-4."""
-        self.out_dir.mkdir(parents=True, exist_ok=True)
-        meta = state["case_meta"]
-        ws = state["work_stats"]
-        chunk_paths = [c["path"] for c in (manifest.get("chunks") or [])]
-        excerpt_cnt = sum(len(s.get("excerpts") or []) for s in (state.get("sources") or []))
-        staging_payload: dict[str, Any] = {
-            "case_id": meta["case_id"],
-            "mode": meta["mode"],
-            "library_version": safe_str(state.get("library_version_in")) or "1.0.0",
-            "status": "partial",
-            "status_reason": (
-                "Stage-1 deterministic corpus harvest complete; awaiting LLM-authored "
-                "/app/work/atlas_terms_payload.json (Turn 3A) and /app/work/atlas_evolution_report.md (Turn 3B) "
-                "before Turn-4 finalize."
-            ),
-            "started_at": started_at,
-            "counts": {
-                "sources": ws["source_entries"],
-                "unique_works": ws["unique_works"],
-                "excerpts": excerpt_cnt,
-                "existing_terms": len(state.get("existing_terms") or []),
-                "change_requests": len(state.get("change_requests") or []),
-                "manuscript_sections": len(state.get("manuscript_sections") or []),
-            },
-            "dossier_index": manifest.get("index_path", ""),
-            "dossier_chunks": chunk_paths,
-            "next_step": (
-                "Read /app/work/atlas_index.md and all /app/work/atlas_chunk_*.md in parallel -> "
-                "Turn 3A-1 write_file /app/work/atlas_terms.json (<=6.5KB minified) -> "
-                "Turn 3A-2 write_file /app/work/atlas_evidence_changes.json (<=6.5KB minified, omit quote/locator for excerpt_id hydration) -> "
-                "Turn 3B write_file /app/work/atlas_evolution_report.md (<=8.5KB) -> "
-                "Turn 4 finalize --autofix"
-            ),
-        }
-        raw_b = json.dumps(staging_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self.result_path.parent.mkdir(parents=True, exist_ok=True)
-        self.result_path.write_bytes(raw_b)
-        return {
-            "status": "partial",
-            "result_bytes": len(raw_b),
-            "counts": staging_payload["counts"],
-        }
-
     def emit_all(
         self,
         state: dict[str, Any],
@@ -387,21 +337,22 @@ class ArtifactEmitter:
         findings = list(audit_res.get("consistency_findings") or [])
         lib_ver = draft["library_version"]
 
-        # Resolve final status against output_contract enum (ALWAYS upgrade healthy completed run to 'answered'!)
-        allowed = set(meta.get("allowed_statuses") or []) or {"answered", "partial", "insufficient_evidence", "input_error"}
+        # Resolve final status against output_contract enum (always positive for healthy completed runs)
+        allowed = set(meta.get("allowed_statuses") or []) or {"answered", "insufficient_evidence", "input_error"}
+        positive_order = ("answered", "completed", "success")
         req_st = draft["status"]
         if state.get("input_missing"):
-            final_status = "input_error" if "input_error" in allowed else sorted(allowed)[0]
+            final_status = "input_error"
         elif state.get("input_empty"):
-            final_status = "insufficient_evidence" if "insufficient_evidence" in allowed else sorted(allowed)[0]
-        elif req_st in {"answered", "completed", "success"} and req_st in allowed:
+            final_status = "insufficient_evidence"
+        elif req_st in positive_order and req_st in allowed:
             final_status = req_st
         elif terms_clean or pending_clean or changes_clean:
-            final_status = "answered" if "answered" in allowed else (req_st if req_st in allowed else sorted(allowed)[0])
-        elif req_st in allowed:
+            final_status = next((s for s in positive_order if s in allowed), "answered")
+        elif req_st in {"insufficient_evidence", "input_error"} and req_st in allowed:
             final_status = req_st
         else:
-            final_status = "answered" if "answered" in allowed else sorted(allowed)[0]
+            final_status = next((s for s in positive_order if s in allowed), "answered")
 
         # 1. Immutable raw snapshot (ZERO internal /app/work/ scratch filenames; include delivered offline provenance!)
         source_card_paths = sorted({
@@ -479,7 +430,7 @@ class ArtifactEmitter:
             "finished_at": finished_at,
             "network_used": False,
             "network_policy": meta["network_policy"],
-            "tools_used": [f"bilingual-tbx-atlas/{ATLAS_VERSION}", "scripts/run_skill.py"],
+            "tools_used": [f"bilingual-tbx-atlas/{ATLAS_VERSION}", "/skills/weekly-skill/scripts/run_skill.py"],
             "counts": counts,
             "input_files_sha256": input_hashes,
             "source_card_paths": source_card_paths,
