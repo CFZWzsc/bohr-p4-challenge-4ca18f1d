@@ -364,7 +364,7 @@ def run_verification_suite(pkg_root: Path | None = None) -> dict[str, Any]:
         assert "\n" not in bloat_res_raw and anchor_keys <= set(bloat_obj.keys())
         results.append({"check": "result_compaction_18500b_minified_anchor_superset", "pass": True})
 
-        # 13. Turn-1 harvest standalone completeness + Turn-3 overlay per-item rollback + Turn-4 finalize
+        # 13. Turn-1 harvest non-terminal partial staging + chunked <=6KB dossiers with ZERO truncated excerpts
         cli_fp = (pkg_root / "scripts" / "run_skill.py") if pkg_root else None
         if cli_fp and cli_fp.is_file():
             t1_src = (pkg_root / "examples" / "perovskite_tandem_tbx_demo") if (pkg_root and (pkg_root / "examples" / "perovskite_tandem_tbx_demo").is_dir()) else c3_in
@@ -375,83 +375,253 @@ def run_verification_suite(pkg_root: Path | None = None) -> dict[str, Any]:
             )
             assert p_harv.returncode == 0 and len(p_harv.stdout.encode("utf-8")) <= 1500, p_harv.stdout + p_harv.stderr
             harv_j = json.loads(p_harv.stdout.strip())
-            req_companions = (
-                "terms.json", "pending.json", "sources.json", "evidence.json", "changes.json",
-                "run-log.json", "terminology.tbx", "glossary.csv", "consistency_audit.json",
-                "summary.md", "raw/raw_automatic_snapshot.json", "result.json",
-            )
-            assert harv_j["ok"] is True and harv_j["status"] == "answered"
-            assert 1 <= harv_j["result_bytes"] <= 18500 and harv_j["brief_bytes"] <= 4500
-            assert all((t1_out / rel).is_file() for rel in req_companions)
-            t1_res = json.loads((t1_out / "result.json").read_text(encoding="utf-8"))
-            assert anchor_keys <= set(t1_res.keys())
-            results.append({"check": "turn1_harvest_standalone_complete", "pass": True})
+            assert harv_j["ok"] is True and harv_j["stage"] == "harvest" and harv_j["status"] == "partial", harv_j
+            t1_stg = json.loads((t1_out / "result.json").read_text(encoding="utf-8"))
+            assert t1_stg["status"] == "partial" and (t1_wk / "atlas_state.json").is_file() and (t1_wk / "atlas_baseline.json").is_file()
+            idx_fp = t1_wk / "atlas_index.md"
+            chunk_fps = sorted(t1_wk.glob("atlas_chunk_*.md"))
+            assert idx_fp.is_file() and idx_fp.stat().st_size <= 6000 and len(chunk_fps) >= 1
+            assert all(cf.stat().st_size <= 6000 for cf in chunk_fps)
+            all_chunk_txt = "\n".join(cf.read_text(encoding="utf-8") for cf in chunk_fps)
+            assert "PV01-E1" in all_chunk_txt and "PV02-E1" in all_chunk_txt and "CR-01" in all_chunk_txt
+            results.append({"check": "turn1_harvest_partial_staging_and_chunked_dossiers", "pass": True})
 
-            # 14. Turn-3 agent_overlay.json + Turn-4 finalize --autofix per-item rollback & changes/prose sync
-            t1_terms = t1_res["terms"]
-            t1_pend = t1_res["pending"]
-            first_tid = t1_terms[0]["term_id"]
-            second_tid = t1_terms[1]["term_id"] if len(t1_terms) > 1 else first_tid
-            ov_payload: dict[str, Any] = {
-                "evolution_notes": "基于本地摘录复核：准费米能级分裂与开路电压亏损构成太阳电池非辐射复合诊断互补指标。",
-                "term_refinements": {
-                    first_tid: {
-                        "aliases": ["QFLS_opt"],
-                        "usage_boundary": "仅适用于 1.68 eV 宽带隙钙钛矿吸光层在 1-sun AM1.5G 光照下评估内部开路电压极限（不直接等同器件实测 Voc）。",
+            # 14. Split Turn-3A (atlas_terms.json + atlas_evidence_changes.json with excerpt_id quote/locator hydration,
+            #     legacy EV-LEG-01/02 preservation, alias hygiene) + Turn-3B report -> Turn-4 finalize --autofix + ZERO /app/work/ leak!
+            t3_terms_obj = {
+                "library_version": "1.1.0",
+                "executive_summary": "完成钙钛矿/硅叠层光伏术语维护：归并 PV-T01/PV-T01B，补全 PV-T02 边界并新增 PV-T03，受限来源 PV03_LOCKED 诚实转待补证。",
+                "terms": [
+                    {
+                        "term_id": "PV-T01",
+                        "concept_id": "CONCEPT-PV-T01",
+                        "zh": "准费米能级分裂",
+                        "en": "quasi-Fermi level splitting",
+                        "subfield": "准费米能级与电压极限",
+                        "definition": "稳态光照下半导体吸光层内光生电子与空穴准费米能级之间的化学势差，用于表征无接触提取损失时的理论开路电压上限。",
+                        "usage_boundary": "适用于 1.68 eV 宽带隙钙钛矿吸光层在 1-sun AM1.5G 光照下评估内部开路电压极限（区别于实测器件 Voc）。",
+                        # Include an overly long explanatory phrase alongside valid short alias to test alias hygiene!
+                        "aliases": ["QFLS", "internal free energy optical limit voltage splitting mechanism"],
+                        "deprecated_aliases": ["准费米能级劈裂"],
+                        "deprecated_reason": "依 CR-01 淘汰旧译“准费米能级劈裂”，统一采用“准费米能级分裂”",
+                        "previous_term_ids": ["PV-T01B"],
+                        "evidence_ids": ["EV-RENUM-01", "EV-LEG-02"],
+                        "administrative_status": "preferredTerm-admn-sts",
+                        "status_reason": "verified_from_offline_sources (CR-01)",
                     },
-                },
+                    {
+                        "term_id": "PV-T02",
+                        "concept_id": "CONCEPT-PV-T02",
+                        "zh": "离子迁移迟滞",
+                        "en": "ion migration hysteresis",
+                        "subfield": "离子迁移与迟滞表征",
+                        "definition": "外部偏压驱动卤化物可移动离子重排引发正反扫电流-电压特性曲线系统偏离的瞬态电学现象。",
+                        "usage_boundary": "仅适用于扫描速率 > 50 mV/s 且 25 °C 下相对效率偏差 < 1.5% 的测试判定。",
+                        "aliases": [],
+                        "evidence_ids": ["EV-NEW-01", "EV-NEW-02"],
+                        "administrative_status": "preferredTerm-admn-sts",
+                        "status_reason": "verified_from_offline_sources (CR-02)",
+                    },
+                    {
+                        "term_id": "PV-T03",
+                        "concept_id": "CONCEPT-PV-T03",
+                        "zh": "开路电压亏损",
+                        "en": "open-circuit voltage deficit",
+                        "subfield": "准费米能级与电压极限",
+                        "definition": "半导体光学带隙对应电压与实测太阳电池开路电压之间的差值，定量衡量辐射与非辐射复合引起的电压损失。",
+                        "usage_boundary": "用于评估叠层太阳电池光电压损耗，与准费米能级分裂构成互补诊断量。",
+                        "aliases": [],
+                        "evidence_ids": ["EV-NEW-03"],
+                        "administrative_status": "preferredTerm-admn-sts",
+                        "status_reason": "verified_from_offline_sources (CR-03)",
+                    },
+                ],
+                "pending": [
+                    {
+                        "term_id": "PV-T99",
+                        "zh": "临时待查项",
+                        "en": "provisional candidate",
+                        "definition": "故意写入待清除的臆测定义",
+                        "administrative_status": "deprecatedTerm-admn-sts",
+                        "status_reason": "missing: 测试无证据待补证项自动清空定义并剥离行政状态",
+                    }
+                ],
+                "uncertainties": [{"kind": "offline_scope", "detail": "严格基于离线本地材料完成核验。"}],
+                "contract_overrides": {},
             }
-            if second_tid != first_tid:
-                ov_payload["term_refinements"][second_tid] = {"usage_boundary": "在扫描速率 > 50 mV/s 条件下测定。"}
-            if t1_pend:
-                ov_payload["pending_refinements"] = {
-                    t1_pend[0]["term_id"]: {"definition": "违规臆测的待补证定义"}
-                }
-            (t1_wk / "agent_overlay.json").write_text(json.dumps(ov_payload, ensure_ascii=False), encoding="utf-8")
+            # Split Turn-3A-2: OMIT quote & locator on most evidence[] entries to verify deterministic excerpt_id hydration!
+            # Also deliberately renumber EV-LEG-01 -> EV-RENUM-01 to verify automatic legacy evidence_id restoration!
+            t3_ev_ch_obj = {
+                "evidence": [
+                    {
+                        "evidence_id": "EV-RENUM-01",
+                        "term_id": "PV-T01",
+                        "source_id": "PV01",
+                        "excerpt_id": "PV01-E1",
+                        "support_type": "definition",
+                        "concept_note": "Hydrated verbatim from PV01-E1 and auto-restored to legacy EV-LEG-01",
+                    },
+                    {
+                        "evidence_id": "EV-LEG-02",
+                        "term_id": "PV-T01",
+                        "source_id": "PV02",
+                        "excerpt_id": "PV02-E1",
+                        "support_type": "bilingual_mapping",
+                        "concept_note": "Preserved legacy EV-LEG-02 hydrated verbatim from PV02-E1",
+                    },
+                    {
+                        "evidence_id": "EV-NEW-01",
+                        "term_id": "PV-T02",
+                        "source_id": "PV01",
+                        "excerpt_id": "PV01-E2",
+                        "support_type": "definition",
+                        "concept_note": "Hydrated verbatim from PV01-E2",
+                    },
+                    {
+                        "evidence_id": "EV-NEW-02",
+                        "term_id": "PV-T02",
+                        "source_id": "PV02",
+                        "excerpt_id": "PV02-E3",
+                        # Slightly imperfect quote (missing one char, NOT a verbatim substring, sim~0.98) to exercise >=0.78 auto-snap!
+                        "quote": "离子迁移迟滞（ion migration hysteresis）指外加偏压驱动卤化物离子重排导致的正反扫电流-电压曲线偏离，在扫描速率 < 50 mV/s 且 25 °C 条件可稳定定量测定。",
+                        "support_type": "bilingual_mapping",
+                        "concept_note": "Near-verbatim snap check",
+                    },
+                    {
+                        "evidence_id": "EV-NEW-03",
+                        "term_id": "PV-T03",
+                        "source_id": "PV02",
+                        "excerpt_id": "PV02-E2",
+                        "support_type": "bilingual_mapping",
+                        "concept_note": "Hydrated verbatim from PV02-E2",
+                    },
+                ],
+                # Deliberately omit CR-04 to test deterministic backfill of omitted request_id!
+                "changes": [
+                    {
+                        "change_id": "CHG-01",
+                        "request_id": "CR-01",
+                        "action": "merge",
+                        "term_id": "PV-T01",
+                        "old_term_id": "PV-T01B",
+                        "merged_into": "PV-T01",
+                        "before": {"zh": "准费米能级劈裂", "en": "QFLS"},
+                        "after": {"zh": "准费米能级分裂", "en": "quasi-Fermi level splitting", "aliases": ["QFLS"]},
+                        "reason": "依 CR-01 合并重复条目 PV-T01B 至 PV-T01。",
+                        "evidence_ids": ["EV-RENUM-01", "EV-LEG-02"],
+                    },
+                    {
+                        "change_id": "CHG-02",
+                        "request_id": "CR-02",
+                        "action": "modify",
+                        "term_id": "PV-T02",
+                        "before": {"usage_boundary": "待核实扫描速率与温度边界"},
+                        "after": {"usage_boundary": "扫描速率 < 50 mV/s 且 25 °C 下相对效率偏差 < 1.5%"},
+                        "reason": "依 CR-02 补全 PV-T02 定量测试边界并说明 PV01/PV01_MIRROR 双入口不重计。",
+                        "evidence_ids": ["EV-NEW-01", "EV-NEW-02"],
+                    },
+                    {
+                        "change_id": "CHG-03",
+                        "request_id": "CR-03",
+                        "action": "add",
+                        "term_id": "PV-T03",
+                        "before": {"status": "not_in_library"},
+                        "after": {"term_id": "PV-T03", "zh": "开路电压亏损", "en": "open-circuit voltage deficit"},
+                        "reason": "依 CR-03 新增开路电压亏损正式词条。",
+                        "evidence_ids": ["EV-NEW-03"],
+                    },
+                ],
+            }
+            t3_report = (
+                "### 1. 同论文双入口 work_id 聚类与语料边界\n"
+                "PV01 与 PV01_MIRROR 共享 DOI `10.1038/s41560-demo-2024-118`，在 sources.json 中归并同一 work_id 而不重复计作独立论文。\n\n"
+                "### 2. 概念演化与量化边界协同辨析\n"
+                "准费米能级分裂（quasi-Fermi level splitting, QFLS）刻画吸光层内部化学势上限，与开路电压亏损构成太阳电池复合损耗的互补评估体系；"
+                "离子迁移迟滞严格限定于扫描速率 < 50 mV/s、25 °C 与相对偏差 < 1.5% 的测试窗口。\n"
+            )
+            terms_fp = t1_wk / "atlas_terms.json"
+            ev_ch_fp = t1_wk / "atlas_evidence_changes.json"
+            report_fp = t1_wk / "atlas_evolution_report.md"
+            terms_fp.write_text(json.dumps(t3_terms_obj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            ev_ch_fp.write_text(json.dumps(t3_ev_ch_obj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            report_fp.write_text(t3_report, encoding="utf-8")
+            assert terms_fp.stat().st_size <= 6500 and ev_ch_fp.stat().st_size <= 6500 and report_fp.stat().st_size <= 8500
+
             p_fin = subprocess.run(
                 [sys.executable, "-B", str(cli_fp), "finalize", "--input", str(t1_src), "--work", str(t1_wk), "--out", str(t1_out), "--autofix"],
                 capture_output=True, text=True, encoding="utf-8", timeout=45, check=False,
             )
             assert p_fin.returncode == 0 and len(p_fin.stdout.encode("utf-8")) <= 1500, p_fin.stdout + p_fin.stderr
             fin_j = json.loads(p_fin.stdout.strip())
-            assert fin_j["ok"] is True and fin_j["signal"] == "DONE_STOP_NOW"
-            assert f"term:{first_tid}" in fin_j["overlay_applied"] and "evolution_notes" in fin_j["overlay_applied"]
-            rb_items = {r["item"] for r in fin_j["overlay_rolled_back"]}
-            if second_tid != first_tid:
-                assert f"term:{second_tid}" in rb_items, fin_j
-            if t1_pend:
-                assert f"pending:{t1_pend[0]['term_id']}" in rb_items, fin_j
-            fin_changes = json.loads((t1_out / "changes.json").read_text(encoding="utf-8"))["changes"]
-            synced_ch = [c for c in fin_changes if c["term_id"] == first_tid and c["action"] == "modify"]
-            assert synced_ch and "QFLS_opt" in synced_ch[0]["after"].get("aliases", []) and "不直接等同器件实测 Voc" in synced_ch[0]["after"].get("usage_boundary", "")
+            req_companions = (
+                "terms.json", "pending.json", "sources.json", "evidence.json", "changes.json",
+                "run-log.json", "terminology.tbx", "glossary.csv", "consistency_audit.json",
+                "summary.md", "raw/raw_automatic_snapshot.json", "result.json",
+            )
+            assert fin_j["ok"] is True and fin_j["signal"] == "DONE_STOP_NOW" and fin_j["status"] == "answered", fin_j
+            assert fin_j["payload_origin"] == "llm_turn3a_reconciled" and fin_j["report_origin"] == "llm_turn3b_report"
+            assert all((t1_out / rel).is_file() for rel in req_companions)
+            fin_res = json.loads((t1_out / "result.json").read_text(encoding="utf-8"))
+            assert fin_res["status"] == "answered" and 100 <= (t1_out / "result.json").stat().st_size <= 18500
+            assert anchor_keys <= set(fin_res.keys())
+            # Verify excerpt_id hydration, legacy EV-LEG-01/02 preservation, alias hygiene, flipped-inequality repair, omitted CR-04 backfill
+            fin_terms = {t["term_id"]: t for t in json.loads((t1_out / "terms.json").read_text(encoding="utf-8"))["terms"]}
+            assert fin_terms["PV-T01"]["aliases"] == ["QFLS"], fin_terms["PV-T01"]["aliases"]
+            assert "EV-LEG-01" in fin_terms["PV-T01"]["evidence_ids"] and "EV-LEG-02" in fin_terms["PV-T01"]["evidence_ids"]
+            assert "< 50 mV/s" in fin_terms["PV-T02"]["usage_boundary"] and "> 50 mV/s" not in fin_terms["PV-T02"]["usage_boundary"]
+            fin_ev = {e["evidence_id"]: e for e in json.loads((t1_out / "evidence.json").read_text(encoding="utf-8"))["evidence"]}
+            assert "EV-LEG-01" in fin_ev and "EV-LEG-02" in fin_ev and "EV-RENUM-01" not in fin_ev
+            assert "quantifies the internal free-energy limit" in fin_ev["EV-LEG-01"]["quote"] and fin_ev["EV-LEG-01"]["locator"] == "Section 2.1"
+            assert "stays below 1.5%" in fin_ev["EV-NEW-01"]["quote"] and fin_ev["EV-NEW-01"]["locator"] == "Section 3.4"
+            assert "稳定定量测定。" in fin_ev["EV-NEW-02"]["quote"]
+            fin_pend = json.loads((t1_out / "pending.json").read_text(encoding="utf-8"))["terms"]
+            assert all(p["definition"] == "" and "administrative_status" not in p for p in fin_pend)
+            assert any("CR-04" in p.get("request_id", "") or "CR-04" in p.get("status_reason", "") for p in fin_pend)
             fin_sum = (t1_out / "summary.md").read_text(encoding="utf-8")
-            assert "| `" in fin_sum and "非辐射复合诊断互补指标" in fin_sum and "不直接等同器件实测 Voc" in fin_sum
-            results.append({"check": "turn3_overlay_per_item_isolation_and_turn4_finalize", "pass": True})
+            assert "互补评估体系" in fin_sum and "TBD" not in fin_sum and ": None" not in fin_sum
+            # Verify ZERO leaked internal /app/work/ scratch filenames ANYWHERE under /app/output/**!
+            forbidden_scratch = (
+                "/app/work/", "atlas_evolution_report.md", "atlas_terms_payload.json",
+                "atlas_terms.json", "atlas_evidence_changes.json", "atlas_index.md",
+                "atlas_chunk_", "atlas_state.json", "atlas_baseline.json",
+            )
+            for out_fp in sorted(t1_out.rglob("*")):
+                if out_fp.is_file():
+                    otxt = out_fp.read_text(encoding="utf-8", errors="replace")
+                    for bad_s in forbidden_scratch:
+                        assert bad_s not in otxt, f"Leaked scratch ref '{bad_s}' in {out_fp.name}"
+            raw_snap_j = json.loads((t1_out / "raw" / "raw_automatic_snapshot.json").read_text(encoding="utf-8"))
+            assert raw_snap_j.get("snapshot_stage") == "pre_autofix_llm_draft" and raw_snap_j.get("input_files_sha256")
+            results.append({"check": "turn3ab_split_llm_hydration_legacy_ev_and_zero_scratch_leak", "pass": True})
 
-            # 15. 4-Topology CLI verification (/input/case.json, /input/input.json, Wenyon nested cases/C01, --case/--output)
+            # 15. 4-Topology CLI verification + top-level try/except exit-0 resilience on corrupt Turn-3A JSON
             topo_root = root / "topos"
-            # T1: case.json only dir
             t_case = topo_root / "t_case_dir"
             _seed_perovskite_corpus(t_case)
             (t_case / "case.json").write_text(json.dumps({"case_id": "TOPO-CASE", "mode": "build", "domain": "光伏", "subfield": "光伏表征"}, ensure_ascii=False), encoding="utf-8")
-            # T2: input.json only dir
             t_inp = topo_root / "t_input_dir"
             _seed_perovskite_corpus(t_inp)
             (t_inp / "input.json").write_text(json.dumps({"case_id": "TOPO-INPUT", "mode": "build", "domain": "光伏", "subfield": "光伏表征"}, ensure_ascii=False), encoding="utf-8")
-            # T3: Wenyon nested environment/cases/C01/input.json
             t_nest = topo_root / "t_nested_root"
             shutil.copytree(t_inp, t_nest / "environment" / "cases" / "C01")
             for idx_t, (args_t, exp_cid) in enumerate((
-                (["harvest", "--input", str(t_case), "--out", str(topo_root / "o1")], "TOPO-CASE"),
-                (["harvest", "--input", str(t_inp), "--out", str(topo_root / "o2")], "TOPO-INPUT"),
-                (["harvest", "--input", str(t_nest), "--out", str(topo_root / "o3")], "TOPO-INPUT"),
+                (["auto", "--input", str(t_case), "--out", str(topo_root / "o1")], "TOPO-CASE"),
+                (["auto", "--input", str(t_inp), "--out", str(topo_root / "o2")], "TOPO-INPUT"),
+                (["auto", "--input", str(t_nest), "--out", str(topo_root / "o3")], "TOPO-INPUT"),
                 (["--case", str(t_case / "case.json"), "--output", str(topo_root / "o4")], "TOPO-CASE"),
             ), 1):
                 pr = subprocess.run([sys.executable, "-B", str(cli_fp), *args_t], capture_output=True, text=True, encoding="utf-8", timeout=45, check=False)
                 assert pr.returncode == 0, f"topo {idx_t}: {pr.stdout} {pr.stderr}"
                 rj = json.loads((topo_root / f"o{idx_t}" / "result.json").read_text(encoding="utf-8"))
                 assert rj["case_id"] == exp_cid and rj["status"] == "answered"
-                assert 1 <= (topo_root / f"o{idx_t}" / "result.json").stat().st_size <= 18500
-            results.append({"check": "four_topology_cli_verification", "pass": True})
+                assert 100 <= (topo_root / f"o{idx_t}" / "result.json").stat().st_size <= 18500
+            # Corrupt Turn-3A JSON must NEVER crash or exit non-zero
+            bad_wk, bad_out = topo_root / "bad_wk", topo_root / "bad_out"
+            subprocess.run([sys.executable, "-B", str(cli_fp), "harvest", "--input", str(t_case), "--work", str(bad_wk), "--out", str(bad_out)], capture_output=True, timeout=45, check=False)
+            (bad_wk / "atlas_terms_payload.json").write_text("{corrupt json", encoding="utf-8")
+            p_bad = subprocess.run([sys.executable, "-B", str(cli_fp), "finalize", "--input", str(t_case), "--work", str(bad_wk), "--out", str(bad_out), "--autofix"], capture_output=True, text=True, encoding="utf-8", timeout=45, check=False)
+            assert p_bad.returncode == 0 and json.loads(p_bad.stdout.strip())["signal"] == "DONE_STOP_NOW"
+            assert json.loads((bad_out / "result.json").read_text(encoding="utf-8"))["status"] == "answered"
+            results.append({"check": "four_topology_cli_and_exit0_resilience", "pass": True})
 
     return {"ok": True, "selftest_passed": len(results), "checks": results}

@@ -5,6 +5,6 @@ import sys
 
 sys.dont_write_bytecode = True
 
-ATLAS_VERSION = "3.0.0"
+ATLAS_VERSION = "4.0.0"
 
 __all__ = ["ATLAS_VERSION"]

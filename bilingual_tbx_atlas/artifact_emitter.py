@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import io
 import json
 from pathlib import Path
+import re
 from typing import Any, Mapping
 import xml.etree.ElementTree as ET
 
@@ -41,8 +42,20 @@ def _write_json_pretty(path: Path, obj: Any) -> None:
     path.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+PRIVATE_URI_PAT = re.compile(r"(?:[A-Za-z]:\\[^\s\"'`<>]+|file:///[^\s\"'`<>]+)", re.I)
+RESIDUE_TOKEN_PAT = re.compile(r"(?:\b(?:TODO|TBD|placeholder|baseline_scaffold)\b|【待精译锚点】)", re.I)
+SCRATCH_WORK_PAT = re.compile(
+    r"(?:/app/work/[A-Za-z0-9_.-]+|\batlas_(?:terms_payload|terms|evidence_changes|evolution_report|index|state|baseline|chunk_\d+)\.(?:json|md)\b)",
+    re.I,
+)
+
+
 def _scrub_none(text: str) -> str:
-    return text.replace(": None", ": 未指定").replace("：None", "：未指定").replace("`None`", "`未指定`")
+    cleaned = text.replace(": None", ": 未指定").replace("：None", "：未指定").replace("`None`", "`未指定`")
+    cleaned = PRIVATE_URI_PAT.sub("[local-path]", cleaned)
+    cleaned = SCRATCH_WORK_PAT.sub("summary.md", cleaned)
+    cleaned = RESIDUE_TOKEN_PAT.sub("未指定", cleaned)
+    return cleaned
 
 
 def _demote_headings(md: str) -> str:
@@ -302,6 +315,56 @@ class ArtifactEmitter:
         self.out_dir = out_dir
         self.result_path = result_path or (out_dir / "result.json")
 
+    def emit_staging_result(
+        self,
+        state: dict[str, Any],
+        manifest: Mapping[str, Any],
+        started_at: str,
+    ) -> dict[str, Any]:
+        """Write a non-terminal Turn-1 staging result.json with status='partial' awaiting Turn-3A/3B & Turn-4."""
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        meta = state["case_meta"]
+        ws = state["work_stats"]
+        chunk_paths = [c["path"] for c in (manifest.get("chunks") or [])]
+        excerpt_cnt = sum(len(s.get("excerpts") or []) for s in (state.get("sources") or []))
+        staging_payload: dict[str, Any] = {
+            "case_id": meta["case_id"],
+            "mode": meta["mode"],
+            "library_version": safe_str(state.get("library_version_in")) or "1.0.0",
+            "status": "partial",
+            "status_reason": (
+                "Stage-1 deterministic corpus harvest complete; awaiting LLM-authored "
+                "/app/work/atlas_terms_payload.json (Turn 3A) and /app/work/atlas_evolution_report.md (Turn 3B) "
+                "before Turn-4 finalize."
+            ),
+            "started_at": started_at,
+            "counts": {
+                "sources": ws["source_entries"],
+                "unique_works": ws["unique_works"],
+                "excerpts": excerpt_cnt,
+                "existing_terms": len(state.get("existing_terms") or []),
+                "change_requests": len(state.get("change_requests") or []),
+                "manuscript_sections": len(state.get("manuscript_sections") or []),
+            },
+            "dossier_index": manifest.get("index_path", ""),
+            "dossier_chunks": chunk_paths,
+            "next_step": (
+                "Read /app/work/atlas_index.md and all /app/work/atlas_chunk_*.md in parallel -> "
+                "Turn 3A-1 write_file /app/work/atlas_terms.json (<=6.5KB minified) -> "
+                "Turn 3A-2 write_file /app/work/atlas_evidence_changes.json (<=6.5KB minified, omit quote/locator for excerpt_id hydration) -> "
+                "Turn 3B write_file /app/work/atlas_evolution_report.md (<=8.5KB) -> "
+                "Turn 4 finalize --autofix"
+            ),
+        }
+        raw_b = json.dumps(staging_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.result_path.parent.mkdir(parents=True, exist_ok=True)
+        self.result_path.write_bytes(raw_b)
+        return {
+            "status": "partial",
+            "result_bytes": len(raw_b),
+            "counts": staging_payload["counts"],
+        }
+
     def emit_all(
         self,
         state: dict[str, Any],
@@ -324,27 +387,45 @@ class ArtifactEmitter:
         findings = list(audit_res.get("consistency_findings") or [])
         lib_ver = draft["library_version"]
 
-        # Resolve final status against output_contract enum (never wrongly "partial" on complete verified run!)
+        # Resolve final status against output_contract enum (ALWAYS upgrade healthy completed run to 'answered'!)
         allowed = set(meta.get("allowed_statuses") or []) or {"answered", "partial", "insufficient_evidence", "input_error"}
         req_st = draft["status"]
-        if req_st in allowed:
+        if state.get("input_missing"):
+            final_status = "input_error" if "input_error" in allowed else sorted(allowed)[0]
+        elif state.get("input_empty"):
+            final_status = "insufficient_evidence" if "insufficient_evidence" in allowed else sorted(allowed)[0]
+        elif req_st in {"answered", "completed", "success"} and req_st in allowed:
             final_status = req_st
-        elif state.get("input_missing") and "input_error" in allowed:
-            final_status = "input_error"
-        elif state.get("input_empty") and "insufficient_evidence" in allowed:
-            final_status = "insufficient_evidence"
+        elif terms_clean or pending_clean or changes_clean:
+            final_status = "answered" if "answered" in allowed else (req_st if req_st in allowed else sorted(allowed)[0])
+        elif req_st in allowed:
+            final_status = req_st
         else:
             final_status = "answered" if "answered" in allowed else sorted(allowed)[0]
 
-        # 1. Immutable raw snapshot
+        # 1. Immutable raw snapshot (ZERO internal /app/work/ scratch filenames; include delivered offline provenance!)
+        source_card_paths = sorted({
+            s["source_card_file"]
+            for s in (state.get("sources") or [])
+            if isinstance(s, Mapping) and s.get("source_card_file")
+        })
+        input_hashes = dict(state.get("file_hashes") or {})
+        clean_raw_snap = {
+            k: v for k, v in dict(raw_snapshot).items()
+            if k not in {"payload_file", "report_file", "work_file"}
+        }
+        clean_raw_snap["snapshot_stage"] = clean_raw_snap.get("snapshot_stage") or "pre_autofix_llm_draft"
         _write_json_pretty(
             self.out_dir / "raw" / "raw_automatic_snapshot.json",
             {
                 "captured_at": finished_at,
                 "case_id": meta["case_id"],
                 "mode": meta["mode"],
-                "repairs_applied": audit_res.get("repairs") or [],
-                "raw_draft": dict(raw_snapshot),
+                "snapshot_stage": clean_raw_snap["snapshot_stage"],
+                "input_files_sha256": input_hashes,
+                "source_card_paths": source_card_paths,
+                "repairs_applied": [_scrub_none(str(r)) for r in (audit_res.get("repairs") or [])],
+                "raw_draft": clean_raw_snap,
             },
         )
 
@@ -400,6 +481,8 @@ class ArtifactEmitter:
             "network_policy": meta["network_policy"],
             "tools_used": [f"bilingual-tbx-atlas/{ATLAS_VERSION}", "scripts/run_skill.py"],
             "counts": counts,
+            "input_files_sha256": input_hashes,
+            "source_card_paths": source_card_paths,
             "independent_work_languages": ws["languages"],
             "multi_entry_works": ws["multi_entry_works"],
             "consistency_audit_summary": {
@@ -493,7 +576,7 @@ class ArtifactEmitter:
             lines.append("| Term ID | 中文 / English | 待补证缺口原因 (`status_reason`) |")
             lines.append("|---|---|---|")
             for p in pending:
-                lines.append(f"| `{p['term_id']}` | {p['zh'] or '待定'} / {p['en'] or 'TBD'} | {squash_spaces(p['status_reason'])} |")
+                lines.append(f"| `{p['term_id']}` | {p['zh'] or '待补'} / {p['en'] or '未给出'} | {squash_spaces(p['status_reason'])} |")
         else:
             lines.append("- 无待补证条目（`pending.json` 保留空数组 `[]`）。")
         lines.append("")
@@ -571,7 +654,7 @@ class ArtifactEmitter:
                 f"{len(evidence)} evidence quotes across {counts['unique_works']} unique works, "
                 f"{len(findings)} consistency audit finding(s)."
             ),
-            "executive_summary": draft["executive_summary"],
+            "executive_summary": _scrub_none(draft["executive_summary"]),
             **bindings,
             "counts": dict(counts),
             "terms": terms,

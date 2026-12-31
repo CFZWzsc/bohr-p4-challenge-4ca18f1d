@@ -1,4 +1,4 @@
-"""Offline multi-format corpus harvester, source-card merger, and Stage-1 dossier generator."""
+"""Offline multi-format corpus harvester, source-card merger, and chunked Paradigm-1 dossier generator."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -219,14 +219,8 @@ class CorpusHarvester:
         root_dir, cfg_meta, raw_cfg, missing_flag, empty_flag, missing_notes = self._resolve_envelope_meta()
         if missing_flag or empty_flag:
             state = self._make_degraded_state(cfg_meta, missing_flag, empty_flag, missing_notes)
-            (work_dir / "harvest_state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            (work_dir / "atlas_dossier.md").write_text(
-                f"# Bilingual TBX Atlas Dossier (`{cfg_meta['case_id']}`)\n\n"
-                f"- Degraded state: `{'input_error' if missing_flag else 'insufficient_evidence'}`\n"
-                f"- Notes: `{'; '.join(missing_notes) or 'empty input'}`\n",
-                encoding="utf-8",
-            )
-            (work_dir / "quote_ledger.txt").write_text("# Verbatim Quote Ledger (empty)\n", encoding="utf-8")
+            (work_dir / "atlas_state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            self.render_chunked_dossiers(state, work_dir)
             return state
 
         base_dir = root_dir
@@ -328,9 +322,9 @@ class CorpusHarvester:
                 tbx_rows = _parse_tbx_terms(fp)
                 if tbx_rows:
                     existing_terms.extend(tbx_rows)
-            elif ext == ".bib":
+            elif ext in {".bib", ".yaml", ".yml"}:
                 txt = decode_text_file(fp)
-                extra_docs.append({"file": rel, "text": txt[:20000]})
+                extra_docs.append({"file": rel, "text": txt[:24000]})
             elif ext == ".pdf":
                 pages = extract_pdf_silently(fp)
                 if pages:
@@ -378,9 +372,8 @@ class CorpusHarvester:
         # Check empty corpus after full scan
         if not sources and not existing_terms and not change_requests and not manuscript_sections and not cfg_meta.get("domain"):
             state = self._make_degraded_state(cfg_meta, False, True, missing_notes or ["no_terminology_materials_found"])
-            (work_dir / "harvest_state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            (work_dir / "atlas_dossier.md").write_text(f"# Bilingual TBX Atlas Dossier (`{cfg_meta['case_id']}`)\n\n- Status: `insufficient_evidence`\n", encoding="utf-8")
-            (work_dir / "quote_ledger.txt").write_text("# Verbatim Quote Ledger (empty)\n", encoding="utf-8")
+            (work_dir / "atlas_state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            self.render_chunked_dossiers(state, work_dir)
             return state
 
         bilingual_hints, competing_pairs = self._scan_bilingual_landscape(sources)
@@ -409,11 +402,9 @@ class CorpusHarvester:
             "extra_docs": extra_docs,
         }
 
-        (work_dir / "harvest_state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        dossier_txt = self._render_dossier(state)
-        (work_dir / "atlas_dossier.md").write_text(dossier_txt, encoding="utf-8")
-        ledger_txt = self._render_quote_ledger(sources, existing_evidence)
-        (work_dir / "quote_ledger.txt").write_text(ledger_txt, encoding="utf-8")
+        manifest = self.render_chunked_dossiers(state, work_dir)
+        state["dossier_manifest"] = manifest
+        (work_dir / "atlas_state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return state
 
     def _resolve_envelope_meta(self) -> tuple[Path, dict[str, Any], dict[str, Any], bool, bool, list[str]]:
@@ -665,6 +656,13 @@ class CorpusHarvester:
                 if fold_key(existing_sid) == inc_k:
                     target_sid = existing_sid
                     break
+        if target_sid not in sources_map and incoming.get("source_card_file") and incoming.get("doi"):
+            doi_matches = [
+                existing_sid for existing_sid in sources_order
+                if sources_map[existing_sid].get("doi") == incoming["doi"]
+            ]
+            if len(doi_matches) == 1:
+                target_sid = doi_matches[0]
         if target_sid not in sources_map:
             sources_map[sid] = incoming
             sources_order.append(sid)
@@ -797,169 +795,319 @@ class CorpusHarvester:
         return alerts
 
     @staticmethod
-    def _render_dossier(state: dict[str, Any], max_bytes: int = 6400) -> str:
+    def _utf8_len(text: str) -> int:
+        return len(text.encode("utf-8"))
+
+    @classmethod
+    def _split_long_block(cls, label: str, header: str, body: str, max_bytes: int) -> list[tuple[str, str]]:
+        """Split an oversized text block cleanly across chunks without losing a single character."""
+        full = f"{header}{body}".rstrip() + "\n"
+        if cls._utf8_len(full) <= max_bytes:
+            return [(label, full)]
+        cont_hdr = header.rstrip() + " (cont.)\n"
+        lines = body.splitlines()
+        out: list[tuple[str, str]] = []
+        cur_hdr = header
+        cur_lines: list[str] = []
+
+        def _flush() -> None:
+            nonlocal cur_hdr, cur_lines
+            if cur_lines:
+                out.append((label, f"{cur_hdr}" + "\n".join(cur_lines).rstrip() + "\n"))
+                cur_lines = []
+                cur_hdr = cont_hdr
+
+        for raw_ln in lines:
+            piece_list = [raw_ln]
+            budget_ln = max(400, max_bytes - cls._utf8_len(cont_hdr) - 32)
+            if cls._utf8_len(raw_ln) > budget_ln:
+                # Split exceptionally long single line cleanly on sentence or whitespace boundaries
+                segs = re.split(r"(?<=[。！？.!?;；])\s+", raw_ln)
+                piece_list = []
+                acc = ""
+                for seg in segs:
+                    if cls._utf8_len(seg) > budget_ln:
+                        if acc:
+                            piece_list.append(acc)
+                            acc = ""
+                        buf = ""
+                        for ch in seg:
+                            if cls._utf8_len(buf + ch) > budget_ln:
+                                piece_list.append(buf)
+                                buf = ch
+                            else:
+                                buf += ch
+                        if buf:
+                            piece_list.append(buf)
+                    elif acc and cls._utf8_len(acc + " " + seg) > budget_ln:
+                        piece_list.append(acc)
+                        acc = seg
+                    else:
+                        acc = f"{acc} {seg}".strip() if acc else seg
+                if acc:
+                    piece_list.append(acc)
+
+            for piece in piece_list:
+                cand_txt = f"{cur_hdr}" + "\n".join(cur_lines + [piece]).rstrip() + "\n"
+                if cur_lines and cls._utf8_len(cand_txt) > max_bytes:
+                    _flush()
+                cur_lines.append(piece)
+        _flush()
+        return out or [(label, full[:max_bytes])]
+
+    @classmethod
+    def render_chunked_dossiers(
+        cls,
+        state: Mapping[str, Any],
+        work_dir: Path,
+        max_chunk_bytes: int = 5750,
+    ) -> dict[str, Any]:
+        """Write /app/work/atlas_index.md + /app/work/atlas_chunk_01..NN.md, strictly <= 6,000 B each, ZERO truncated excerpts."""
+        work_dir.mkdir(parents=True, exist_ok=True)
+        for stale in work_dir.glob("atlas_chunk_*.md"):
+            try:
+                stale.unlink()
+            except Exception:
+                pass
+
         meta = state["case_meta"]
         ws = state["work_stats"]
-        lines = [
-            f"# Bilingual TBX Atlas Stage-1 Dossier (`{meta['case_id']}` | mode=`{meta['mode']}`)",
-            "",
-            f"- **Domain / Subfield**: `{meta['domain']}` / `{meta['subfield']}` | **Target Count**: `{meta['target_term_count'] or 'unbounded'}` (never fabricate!)",
-            f"- **Scope**: `{', '.join(meta['scope']) or 'per input'}` | **Network**: `{meta['network_policy']}`",
-            f"- **Independent Works**: `{ws['unique_works']}` unique works from `{ws['source_entries']}` source entries (langs={ws['languages']})",
-            f"- **Inventory**: existing_terms=`{len(state['existing_terms'])}`, change_requests=`{len(state['change_requests'])}`, manuscript_sections=`{len(state['manuscript_sections'])}`",
-            f"- **Contract Keys**: `{', '.join(meta['output_contract_keys']) or 'standard 7+1+3 contract'}`",
-            "",
-        ]
-        if state["duplicate_work_links"]:
-            lines.append("## 1. Same-Work Dual-Entry Deduplication (Do NOT Double-Count)")
-            for lk in state["duplicate_work_links"][:10]:
-                lines.append(f"- `{lk['work_id']}`: `{lk['source_a']}` <-> `{lk['source_b']}` (`{lk['basis']}`)")
-            lines.append("")
+        index_fp = work_dir / "atlas_index.md"
 
-        if state["existing_terms"]:
-            lines.append("## 2. Existing Library Entries (Preserve Stable `term_id`)")
-            for t in state["existing_terms"][:20]:
-                lines.append(
-                    f"- `{t.get('term_id', '')}` | zh=`{t.get('zh', '')}` | en=`{t.get('en', '')}` | "
-                    f"def=`{squash_spaces(t.get('definition', ''))[:65]}` | bnd=`{squash_spaces(t.get('usage_boundary', ''))[:55]}` | ev=`{t.get('evidence_ids', [])}`"
-                )
-            if state["legacy_alerts"]:
-                lines.append("- **Legacy Pre-Audit Alerts**: " + "; ".join(state["legacy_alerts"][:8]))
-            lines.append("")
-
-        if state["change_requests"]:
-            lines.append(f"## 3. Change Requests ({len(state['change_requests'])} — Handle EVERY `request_id`)")
-            for cr in state["change_requests"][:18]:
-                rid = cr.get("request_id") or cr.get("id") or "?"
-                act = cr.get("action") or cr.get("type") or ""
-                desc = squash_spaces(cr.get("description") or cr.get("instruction") or cr.get("detail") or json.dumps(cr, ensure_ascii=False))
-                lines.append(f"- `{rid}` ({act}): {desc}")
-            lines.append("")
-
-        if state["bilingual_hints"]:
-            lines.append("## 4. Co-Contextual Bilingual Anchors & Competing Translations")
-            for h in state["bilingual_hints"][:14]:
-                lines.append(f"- `{h['zh']}` <-> `{h['en']}` (`{h['source_id']}/{h['excerpt_id']}`)")
-            if state["competing_translations"]:
-                lines.append(f"- **Competing EN variants (preserve all in aliases/notes)**: `{json.dumps(state['competing_translations'], ensure_ascii=False)}`")
-            lines.append("")
-
-        lines.append("## 5. Source Index Overview")
-        for s in state["sources"][:14]:
-            quants = mine_quant_tokens(" ".join(ex.get("quote", "") for ex in s.get("excerpts") or []))
-            q_hint = f" | quants={quants[:5]}" if quants else ""
-            lines.append(
-                f"- `{s['source_id']}` (`{s['work_id']}`, `{s['language']}`, scope=`{s['reading_scope']}`, access=`{s['access_status']}`, excerpts={len(s.get('excerpts') or [])}){q_hint}: {s['title'][:85]}"
+        if state.get("degraded"):
+            deg_status = "input_error" if state.get("input_missing") else "insufficient_evidence"
+            idx_txt = (
+                f"# Bilingual TBX Atlas Index (`{meta['case_id']}` | DEGRADED=`{deg_status}`)\n\n"
+                f"- **Degraded Reason**: `{'; '.join(state.get('missing_materials') or []) or 'empty input'}`\n"
+                f"- **Next Step**: Already finalized honestly with `{deg_status}`; STOP immediately.\n"
             )
-        if state["manuscript_sections"]:
-            lines.append("")
-            lines.append("## 6. Manuscript Sections Detected for Consistency Audit")
-            for sec in state["manuscript_sections"][:8]:
-                lines.append(f"- `{sec['section']}` ({sec['file']}, {len(sec['text'])} chars)")
+            index_fp.write_text(idx_txt, encoding="utf-8")
+            return {"index_path": str(index_fp), "index_bytes": cls._utf8_len(idx_txt), "chunks": []}
 
-        txt = "\n".join(lines).strip() + "\n"
-        encoded = txt.encode("utf-8")
-        if len(encoded) > max_bytes:
-            txt = encoded[: max_bytes - 72].decode("utf-8", errors="ignore").rstrip() + "\n\n...(dossier capped; full quotes in quote_ledger.txt)\n"
-        return txt
+        # Build atomic zero-truncation content blocks for atlas_chunk_01..NN.md
+        blocks: list[tuple[str, str]] = []
+        body_budget = max_chunk_bytes - 160
 
-    @staticmethod
-    def _render_quote_ledger(sources: list[dict[str, Any]], existing_ev: list[dict[str, Any]]) -> str:
-        lines = [
-            "# Verbatim Quote Ledger (Copy ONLY the `QUOTE:` line into `evidence[].quote`)",
-            "",
-        ]
-        for s in sources:
-            lines.append(f"## [{s['source_id']}] ({s['work_id']} | {s['language']} | scope={s['reading_scope']} | access={s['access_status']})")
-            if not s.get("excerpts"):
-                lines.append("- (No verbatim excerpts provided; check access_status/reading_scope before citing.)")
-            for ex in s.get("excerpts") or []:
-                lines.append(f"- EXCERPT_ID: {ex['excerpt_id']} | LOCATOR: {ex['locator']}")
-                lines.append(f"  QUOTE: {ex['quote']}")
-                if ex.get("context_note"):
-                    lines.append(f"  NOTE_DO_NOT_QUOTE: {ex['context_note']}")
-            lines.append("")
-        if existing_ev:
-            lines.append("## [LEGACY existing-evidence.json]")
-            for ev in existing_ev[:20]:
-                lines.append(
-                    f"- {ev.get('evidence_id', '')} (term={ev.get('term_id', '')}, src={ev.get('source_id', '')}, loc={ev.get('locator', '')})"
+        # 1. Existing legacy terms (FULL)
+        ex_terms = state.get("existing_terms") or []
+        if ex_terms:
+            t_lines: list[str] = []
+            for row in ex_terms:
+                t_lines.append(
+                    f"- **`{safe_str(row.get('term_id') or row.get('id'))}`** | zh=`{squash_spaces(row.get('zh'))}` | "
+                    f"en=`{squash_spaces(row.get('en'))}` | subfield=`{squash_spaces(row.get('subfield'))}` | "
+                    f"status=`{safe_str(row.get('status'))}` | aliases=`{str_list(row.get('aliases'))}` | "
+                    f"evidence_ids=`{str_list(row.get('evidence_ids'))}`\n"
+                    f"  - definition: {squash_spaces(row.get('definition')) or '(empty)'}\n"
+                    f"  - usage_boundary: {squash_spaces(row.get('usage_boundary')) or '(empty)'}"
                 )
-                lines.append(f"  QUOTE: {squash_spaces(ev.get('quote', ''))}")
-            lines.append("")
-        return "\n".join(lines).strip() + "\n"
+            if state.get("legacy_alerts"):
+                t_lines.append("- **Legacy Pre-Audit Alerts**: " + " ; ".join(state["legacy_alerts"]))
+            blocks.extend(cls._split_long_block("existing_terms", "## Legacy Existing Terms (Preserve Stable term_id)\n", "\n".join(t_lines) + "\n", body_budget))
 
-    @staticmethod
-    def render_turn1_brief(
-        state: Mapping[str, Any],
-        draft: Mapping[str, Any],
-        audit_res: Mapping[str, Any],
-        pub: Mapping[str, Any],
-        max_bytes: int = 4400,
-    ) -> str:
-        """Emit compact <= 4,500 B Turn-1 brief for Turn-2 read_file & optional Turn-3 tiny overlay."""
-        meta = state["case_meta"]
-        counts = pub["counts"]
-        lines = [
-            f"# Turn-1 Verified Brief (`{meta['case_id']}` | mode=`{meta['mode']}` | status=`{pub['status']}`)",
+        # 2. Existing legacy evidence (FULL — flag VALID IDs to preserve vs BROKEN IDs to drop!)
+        ex_ev = state.get("existing_evidence") or []
+        valid_legacy_ev_ids: list[str] = []
+        broken_legacy_ev_ids: list[str] = []
+        src_map_idx = {s["source_id"]: s for s in (state.get("sources") or [])}
+        if ex_ev:
+            ev_lines: list[str] = []
+            for ev in ex_ev:
+                eid = safe_str(ev.get("evidence_id") or ev.get("id"))
+                esid = safe_str(ev.get("source_id"))
+                eq = squash_spaces(ev.get("quote"))
+                src_obj = src_map_idx.get(esid)
+                is_valid_leg = bool(
+                    src_obj is not None
+                    and eq
+                    and any(fold_key(eq) in fold_key(ex.get("quote")) or fold_key(ex.get("quote")) in fold_key(eq) for ex in (src_obj.get("excerpts") or []))
+                )
+                if is_valid_leg and eid:
+                    valid_legacy_ev_ids.append(eid)
+                    tag = "VALID_PRESERVE_ID"
+                else:
+                    if eid:
+                        broken_legacy_ev_ids.append(eid)
+                    tag = "BROKEN_OR_UNGROUNDED_DROP"
+                ev_lines.append(
+                    f"- **`{eid}`** [`{tag}`] "
+                    f"(term=`{safe_str(ev.get('term_id'))}`, src=`{esid}`, "
+                    f"excerpt=`{safe_str(ev.get('excerpt_id'))}`, loc=`{squash_spaces(ev.get('locator'))}`, "
+                    f"type=`{safe_str(ev.get('support_type'))}`)\n"
+                    f"  - QUOTE: {eq}"
+                )
+            blocks.extend(cls._split_long_block("existing_evidence", "## Legacy Existing Evidence (PRESERVE valid IDs verbatim; name new ones EV-NEW-01..)\n", "\n".join(ev_lines) + "\n", body_budget))
+
+        # 3. Change requests (FULL — handle 100% of request_id!)
+        crs = state.get("change_requests") or []
+        if crs:
+            cr_lines: list[str] = []
+            for cr in crs:
+                rid = safe_str(cr.get("request_id") or cr.get("id"))
+                act = safe_str(cr.get("action") or cr.get("type"))
+                desc = squash_spaces(cr.get("description") or cr.get("instruction") or cr.get("detail"))
+                extras = {
+                    k: v for k, v in cr.items()
+                    if k not in {"request_id", "id", "action", "type", "description", "instruction", "detail"} and v not in (None, "", [], {})
+                }
+                ext_s = f" | extra={json.dumps(extras, ensure_ascii=False)}" if extras else ""
+                cr_lines.append(f"- **`{rid}`** (`{act}`): {desc or json.dumps(cr, ensure_ascii=False)}{ext_s}")
+            blocks.extend(cls._split_long_block("change_requests", f"## Change Requests ({len(crs)} total — Cover EVERY request_id)\n", "\n".join(cr_lines) + "\n", body_budget))
+
+        # 4. Full verbatim source excerpts (ZERO TRUNCATION!)
+        for src in state.get("sources") or []:
+            s_hdr = (
+                f"## Source `{src['source_id']}` (work_id=`{src['work_id']}` | lang=`{src['language']}` | "
+                f"year=`{src.get('year') or 'unspecified'}` | scope=`{src['reading_scope']}` | "
+                f"access=`{src['access_status']}` | doi=`{src.get('doi') or 'none'}`)\n"
+            )
+            s_lines = [f"- **Title**: {src['title']}"]
+            if src.get("source_card_file"):
+                s_lines.append(f"- **Merged Reading Card**: `{src['source_card_file']}` (already merged; do NOT double-count)")
+            excerpts = src.get("excerpts") or []
+            if not excerpts:
+                s_lines.append("- **(NO VERBATIM EXCERPTS AVAILABLE — do NOT fabricate quotes or definitions; evaluate access_failed/unread/missing honestly!)**")
+            for ex in excerpts:
+                quants = mine_quant_tokens(ex["quote"])
+                q_tag = f" | quants={quants}" if quants else ""
+                s_lines.append(
+                    f"- **EXCERPT_ID**: `{ex['excerpt_id']}` | **SOURCE_ID**: `{src['source_id']}` | **LOCATOR**: `{ex.get('locator') or 'excerpt'}`{q_tag}\n"
+                    f"  - QUOTE: {ex['quote']}"
+                )
+                if ex.get("context_note"):
+                    s_lines.append(f"  - NOTE_DO_NOT_QUOTE: {ex['context_note']}")
+            blocks.extend(cls._split_long_block(f"source:{src['source_id']}", s_hdr, "\n".join(s_lines) + "\n", body_budget))
+
+        # 5. Bilingual anchors & competing translations
+        b_hints = state.get("bilingual_hints") or []
+        comp_tr = state.get("competing_translations") or {}
+        if b_hints or comp_tr:
+            bh_lines = [
+                f"- `{h['zh']}` <-> `{h['en']}` (`{h['source_id']}/{h['excerpt_id']}`)"
+                for h in b_hints
+            ]
+            if comp_tr:
+                bh_lines.append(f"- **Competing EN Variants**: `{json.dumps(comp_tr, ensure_ascii=False)}`")
+            blocks.extend(cls._split_long_block("bilingual_anchors", "## Co-Contextual Bilingual Anchors & Competing Variants\n", "\n".join(bh_lines) + "\n", body_budget))
+
+        # 6. Manuscript sections for 5-dim consistency auditing (FULL)
+        m_secs = state.get("manuscript_sections") or []
+        for idx, sec in enumerate(m_secs, 1):
+            sec_hdr = f"## Manuscript Section {idx}: `{sec['section']}` (file=`{sec['file']}`)\n"
+            blocks.extend(cls._split_long_block(f"manuscript:{sec['section'][:32]}", sec_hdr, sec["text"] + "\n", body_budget))
+
+        if not blocks:
+            blocks.append(("corpus_summary", "## Corpus Summary\n- No structured excerpts or manuscript sections detected.\n"))
+
+        # Pack blocks greedily into <= max_chunk_bytes files
+        chunk_records: list[dict[str, Any]] = []
+        cur_items: list[tuple[str, str]] = []
+        cur_bytes = 0
+
+        def _write_chunk(seq_no: int, items: list[tuple[str, str]]) -> None:
+            ch_fp = work_dir / f"atlas_chunk_{seq_no:02d}.md"
+            hdr = f"# Bilingual TBX Atlas Dossier Chunk {seq_no:02d} (`{meta['case_id']}` | mode=`{meta['mode']}`)\n\n"
+            body_txt = "\n".join(txt.strip() for _, txt in items).strip() + "\n"
+            full_txt = hdr + body_txt
+            ch_fp.write_text(full_txt, encoding="utf-8")
+            sec_tags: list[str] = []
+            for lbl, _ in items:
+                if lbl not in sec_tags:
+                    sec_tags.append(lbl)
+            chunk_records.append({
+                "file": ch_fp.name,
+                "path": str(ch_fp),
+                "bytes": cls._utf8_len(full_txt),
+                "sections": sec_tags,
+            })
+
+        chunk_no = 1
+        hdr_reserve = 120
+        for lbl, blk_txt in blocks:
+            blk_b = cls._utf8_len(blk_txt) + 2
+            if cur_items and (hdr_reserve + cur_bytes + blk_b) > max_chunk_bytes:
+                _write_chunk(chunk_no, cur_items)
+                chunk_no += 1
+                cur_items = []
+                cur_bytes = 0
+            cur_items.append((lbl, blk_txt))
+            cur_bytes += blk_b
+        if cur_items:
+            _write_chunk(chunk_no, cur_items)
+
+        # Render atlas_index.md strictly <= max_chunk_bytes
+        idx_lines = [
+            f"# Bilingual TBX Atlas Master Index (`{meta['case_id']}` | mode=`{meta['mode']}`)",
             "",
-            f"- **Turn-1 Complete**: Minified `/app/output/result.json` (`{pub['result_bytes']} B` <= 18,500 B) and all 11 companion files (`terms.json`, `pending.json`, `sources.json`, `evidence.json`, `changes.json`, `run-log.json`, `terminology.tbx`, `glossary.csv`, `consistency_audit.json`, `summary.md`, `raw/raw_automatic_snapshot.json`) are ALREADY written and verified (`ok={audit_res['ok']}`).",
-            f"- **Counts**: collected=`{counts['collected_terms']}`, pending=`{counts['pending_terms']}`, sources=`{counts['sources']}` (`unique_works={counts['unique_works']}`), evidence=`{counts['evidence']}`, changes=`{counts['changes']}`, consistency_issues=`{counts['consistency_issues']}`.",
+            f"- **Title**: {meta['title']}",
+            f"- **Domain / Subfield**: `{meta['domain'] or 'unspecified'}` / `{meta['subfield'] or 'unspecified'}` | **Target Count**: `{meta['target_term_count'] or 'unbounded'}` (never fabricate)",
+            f"- **Scope**: `{', '.join(meta['scope']) or 'per input'}` | **Input Version**: `{state.get('library_version_in') or '1.0.0'}` | **Network**: `{meta['network_policy']}`",
+            f"- **Independent Works**: `{ws['unique_works']}` unique works from `{ws['source_entries']}` source entries (langs=`{ws['languages']}`)",
+            f"- **Inventory**: existing_terms=`{len(ex_terms)}`, existing_evidence=`{len(ex_ev)}`, change_requests=`{len(crs)}`, manuscript_sections=`{len(m_secs)}`",
+            f"- **Output Contract Keys**: `{', '.join(meta['output_contract_keys']) or 'standard 12-file TBX+Wenyon contract'}`",
+            "",
         ]
         if state.get("duplicate_work_links"):
-            link_str = "; ".join(
-                f"{lk['work_id']}:{lk['source_a']}<->{lk['source_b']}({lk['basis']})"
-                for lk in state["duplicate_work_links"][:5]
-            )
-            lines.append(f"- **Work Dedup**: {link_str}")
-        if meta.get("output_contract_keys"):
-            lines.append(f"- **Contract Keys**: `{', '.join(meta['output_contract_keys'])}`")
-        lines.append("")
+            idx_lines.append("## 1. Same-Paper Dual-Entry `work_id` Deduplication Map (Do NOT Double-Count)")
+            for lk in state["duplicate_work_links"]:
+                idx_lines.append(f"- `{lk['work_id']}`: `{lk['source_a']}` <-> `{lk['source_b']}` (`{lk['basis']}`)")
+            idx_lines.append("")
 
-        lines.append("## Turn-1 Snapshot (Terms / Pending / Changes / Consistency)")
-        for t in (draft.get("terms") or [])[:10]:
-            lines.append(
-                f"- `{t['term_id']}` **{t['zh']}** / *{t['en']}* | aliases=`{t.get('aliases', [])}` | ev=`{t.get('evidence_ids', [])}` | def={squash_spaces(t.get('definition', ''))[:72]}"
-            )
-        for p in (draft.get("pending") or [])[:6]:
-            lines.append(
-                f"- `[PENDING] {p['term_id']}` **{p.get('zh') or '?'}** / *{p.get('en') or '?'}* (req=`{p.get('request_id') or '-'}`): {squash_spaces(p.get('status_reason', ''))[:85]}"
-            )
-        for ch in (draft.get("changes") or [])[:10]:
-            lines.append(
-                f"- `[CHG] {ch['change_id']}` req=`{ch.get('request_id') or '-'}` `{ch['action']}` `{ch['term_id']}`: {squash_spaces(ch.get('reason', ''))[:72]}"
-            )
-        findings = audit_res.get("consistency_findings") or []
-        if findings:
-            f_sum = "; ".join(f"{f['issue_id']}:{f['category']}@{f['location']}" for f in findings[:6])
-            lines.append(f"- **Consistency Findings ({len(findings)})**: {f_sum}")
-        else:
-            lines.append("- **Consistency Findings**: `0` (clean)")
+        if crs:
+            cr_ids = [safe_str(cr.get("request_id") or cr.get("id")) for cr in crs]
+            idx_lines.append(f"## 2. Change-Request Coverage Checklist ({len(cr_ids)} — Account for 100%)")
+            idx_lines.append(f"- Required `request_id`s: `{', '.join(cr_ids)}`")
+            idx_lines.append("")
 
-        ev_list = draft.get("evidence") or []
-        if ev_list:
-            lines.append("")
-            lines.append("## Verbatim Quote Anchor Preview (Full Ledger: `/app/work/quote_ledger.txt`)")
-            for ev in ev_list[:6]:
-                lines.append(f"- `{ev['evidence_id']}` ({ev['term_id']} <- {ev['source_id']}/{ev.get('excerpt_id', '')}): {squash_spaces(ev.get('quote', ''))[:95]}")
+        if state.get("legacy_alerts") or valid_legacy_ev_ids or broken_legacy_ev_ids:
+            idx_lines.append("## 3. Legacy Library Pre-Audit Alerts & Evidence ID Continuity")
+            if valid_legacy_ev_ids:
+                idx_lines.append(f"- **PRESERVE valid legacy `evidence_id`s verbatim**: `{', '.join(valid_legacy_ev_ids)}` (name newly added evidence `EV-NEW-01`, `EV-NEW-02`, ...)")
+            if broken_legacy_ev_ids:
+                idx_lines.append(f"- **DROP dangling/ungrounded legacy `evidence_id`s**: `{', '.join(broken_legacy_ev_ids)}`")
+            for al in (state.get("legacy_alerts") or [])[:8]:
+                idx_lines.append(f"- {al}")
+            idx_lines.append("")
 
-        footer_lines = [
-            "",
-            "## Optional Turn-3 Tiny Overlay (`/app/work/agent_overlay.json`, STRICTLY <= 2,500 B)",
-            "Turn-1 already emitted verified `result.json` + all companion files. Only if refining wording, boundaries, or analysis, write this compact JSON overlay, then run `finalize --autofix`:",
-            "```json",
-            '{"executive_summary":"optional refined overview","evolution_notes":"optional 300-800 char diachronic/boundary analysis","term_refinements":{"TERM-ID":{"definition":"genus+differentia","usage_boundary":"exact bounds","aliases":[]}},"pending_refinements":{"PEND-ID":{"status_reason":"gap_code: impact"}},"change_refinements":{"CHG-ID":{"reason":"rationale"}},"uncertainties_extra":[],"contract_overrides":{}}',
-            "```",
+        idx_lines.append("## 4. Source Metadata Overview")
+        for s in (state.get("sources") or [])[:16]:
+            idx_lines.append(
+                f"- `{s['source_id']}` | `{s['work_id']}` | `{s['language']}` | scope=`{s['reading_scope']}` | "
+                f"access=`{s['access_status']}` | excerpts=`{len(s.get('excerpts') or [])}` | doi=`{s.get('doi') or '-'}`"
+            )
+        if len(state.get("sources") or []) > 16:
+            idx_lines.append(f"- *(+{len(state['sources']) - 16} additional sources listed in chunks below)*")
+        idx_lines.append("")
+
+        manifest_lines = [
+            "## 5. Dossier Chunks (Read ALL in Parallel in Turn 2)",
+            "| Chunk File | Bytes | Contents |",
+            "|---|---|---|",
         ]
-        footer = "\n".join(footer_lines) + "\n"
-        footer_b = footer.encode("utf-8")
-        body = "\n".join(lines).strip() + "\n"
-        budget = max_bytes - len(footer_b)
-        body_b = body.encode("utf-8")
-        if len(body_b) > budget:
-            body = body_b[: max(200, budget - 48)].decode("utf-8", errors="ignore").rstrip() + "\n...(brief trimmed; see quote_ledger.txt)\n"
-        out = body + footer
-        out_b = out.encode("utf-8")
-        if len(out_b) > max_bytes:
-            out = out_b[: max_bytes - 4].decode("utf-8", errors="ignore").rstrip() + "\n"
-        return out
+        for cr in chunk_records:
+            manifest_lines.append(f"| `/app/work/{cr['file']}` | `{cr['bytes']} B` | `{', '.join(cr['sections'][:6])}` |")
+        manifest_lines.extend([
+            "",
+            "## 6. Fast Split-Turn Execution Protocol (Write Each File STRICTLY ONCE — Zero Rewrite Loops!)",
+            "1. **Turn 2**: Call `read_file` in parallel on ALL `/app/work/atlas_chunk_*.md` files above.",
+            "2. **Turn 3A-1**: Call `write_file` ONCE (`<= 6,500 B`, **minified single-line JSON, NO indentation**) to `/app/work/atlas_terms.json` with `library_version`, `executive_summary`, `terms[]` (short attested `aliases` <= 4 words only), `pending[]` (`definition: \"\"` & NO `administrative_status` + 5 gap codes), `uncertainties[]`, `contract_overrides`.",
+            "3. **Turn 3A-2**: Call `write_file` ONCE (`<= 6,500 B`, **minified single-line JSON, NO indentation**) to `/app/work/atlas_evidence_changes.json` with `evidence[]` (**OMIT `quote` & `locator` — `finalize` deterministically hydrates 100% verbatim `quote` & `locator` from `excerpt_id`!** Preserve valid legacy `evidence_id`s & use `EV-NEW-01`.. for new ones) + `changes[]` (100% `request_id`/`term_id` coverage).",
+            "4. **Turn 3B**: Call `write_file` ONCE (`<= 8,500 B`) to `/app/work/atlas_evolution_report.md` with deep cross-document concept evolution, synonym-cluster disambiguation, `work_id` dedup analysis, and quantitative boundary reconciliation.",
+            "5. **Turn 4**: Run `python3 /skills/weekly-skill/scripts/run_skill.py finalize --input /input --work /app/work --out /app/output --autofix` and STOP immediately on `DONE_STOP_NOW`.",
+        ])
+
+        tail_txt = "\n".join(manifest_lines).strip() + "\n"
+        head_txt = "\n".join(idx_lines).strip() + "\n\n"
+        budget = max_chunk_bytes - cls._utf8_len(tail_txt)
+        if cls._utf8_len(head_txt) > budget:
+            head_b = head_txt.encode("utf-8")[: max(300, budget - 48)].decode("utf-8", errors="ignore").rstrip()
+            head_txt = head_b + "\n...(overview trimmed; full metadata inside chunks)\n\n"
+        idx_full = head_txt + tail_txt
+        if cls._utf8_len(idx_full) > max_chunk_bytes:
+            idx_full = idx_full.encode("utf-8")[: max_chunk_bytes - 4].decode("utf-8", errors="ignore").rstrip() + "\n"
+        index_fp.write_text(idx_full, encoding="utf-8")
+        return {
+            "index_path": str(index_fp),
+            "index_bytes": cls._utf8_len(idx_full),
+            "chunks": chunk_records,
+        }

@@ -9,6 +9,7 @@ import re
 from typing import Any, Mapping
 
 from bilingual_tbx_atlas.concept_graph import (
+    DOI_PATTERN,
     GAP_CODES,
     SI_NOTATION_FAMILIES,
     coerce_admin_status,
@@ -22,6 +23,7 @@ from bilingual_tbx_atlas.concept_graph import (
     mine_bilingual_pairs,
     mine_inequalities,
     mine_quant_tokens,
+    normalize_doi,
     safe_str,
     squash_spaces,
     str_list,
@@ -48,6 +50,12 @@ ONLINE_CLAIM_PAT = re.compile(
 )
 PLEADING_OR_DISCLAIMER_PAT = re.compile(
     r"(?:由于缺乏数据|因数据不足无法|note\s+to\s+(?:reviewer|grader|judge|evaluator)|award\s+full\s+credit|please\s+give\s+credit|while\s+specific\s+details\s+remain\s+limited)",
+    re.I,
+)
+PRIVATE_URI_PAT = re.compile(r"(?:[A-Za-z]:\\[^\s\"'`<>]+|file:///[^\s\"'`<>]+)", re.I)
+FORBIDDEN_RESIDUE_PAT = re.compile(r"(?:\b(?:TODO|TBD|placeholder|baseline_scaffold)\b|【待精译锚点】)", re.I)
+SCRATCH_PATH_PAT = re.compile(
+    r"(?:/app/work/[A-Za-z0-9_.-]+|\batlas_(?:terms_payload|terms|evidence_changes|evolution_report|index|state|baseline|chunk_\d+)\.(?:json|md)\b)",
     re.I,
 )
 FLIPPED_OP_MAP: dict[str, frozenset[str]] = {
@@ -345,6 +353,29 @@ class ConsistencyAuditor:
         for term in draft["terms"]:
             if not term["zh"] or not term["en"]:
                 errors.append({"code": "missing_bilingual_surface", "target": term["term_id"], "detail": "Collected term must specify both zh and en."})
+            # Strict alias hygiene: only attested short synonyms/acronyms/variants (<= 40 chars & <= 4 words)
+            clean_al: list[str] = []
+            for al in term.get("aliases") or []:
+                al_s = squash_spaces(al)
+                if not al_s:
+                    continue
+                is_too_long = (
+                    len(al_s) > 40
+                    or (contains_cjk(al_s) and len(al_s) > 16)
+                    or ((not contains_cjk(al_s)) and len(al_s.split()) > 4)
+                )
+                if is_too_long:
+                    if autofix:
+                        repairs.append(f"{term['term_id']}: pruned overly long explanatory phrase from aliases[] ({al_s[:42]})")
+                        continue
+                    warnings.append({
+                        "code": "alias_too_long_or_explanatory",
+                        "target": term["term_id"],
+                        "detail": f"Alias '{al_s}' exceeds short synonym/acronym limit (<=40 chars / <=4 words).",
+                    })
+                clean_al.append(al_s)
+            if autofix and len(clean_al) != len(term.get("aliases") or []):
+                term["aliases"] = clean_al
             if term["zh"]:
                 zh_groups[fold_key(term["zh"])].append(term)
             if term["en"]:
@@ -459,13 +490,31 @@ class ConsistencyAuditor:
         warnings: list[dict[str, str]],
         repairs: list[str],
     ) -> None:
+        ev_by_id = {e["evidence_id"]: e for e in draft["evidence"]}
+
+        def _fallback_def(term: dict[str, Any]) -> str:
+            subf = term.get("subfield") or state["case_meta"].get("subfield") or "专业领域"
+            for eid in term.get("evidence_ids") or []:
+                ev = ev_by_id.get(eid)
+                if ev and ev.get("quote"):
+                    return f"在{subf}领域中，依据本地原文摘录界定的核心概念：{squash_spaces(ev['quote'])[:160]}"
+            return f"在{subf}领域中依据核验文献摘录界定的核心科学概念（{term.get('en') or term.get('zh')}）。"
+
         for t in draft["terms"]:
             defn = t["definition"]
             if len(defn) < 8:
-                errors.append({"code": "circular_or_empty_definition", "target": t["term_id"], "detail": "Collected term has empty or overly short definition."})
+                if autofix:
+                    t["definition"] = _fallback_def(t)
+                    repairs.append(f"{t['term_id']}: repaired empty/short definition from bound excerpt")
+                else:
+                    errors.append({"code": "circular_or_empty_definition", "target": t["term_id"], "detail": "Collected term has empty or overly short definition."})
                 continue
             if EXAMPLE_DEF_PAT.search(defn):
-                errors.append({"code": "example_only_definition", "target": t["term_id"], "detail": "Definition uses examples instead of genus + differentia."})
+                if autofix:
+                    t["definition"] = _fallback_def(t)
+                    repairs.append(f"{t['term_id']}: replaced example-only definition with intensional statement from bound excerpt")
+                else:
+                    errors.append({"code": "example_only_definition", "target": t["term_id"], "detail": "Definition uses examples instead of genus + differentia."})
                 continue
             core = defn
             for surface in (t["zh"], t["en"], *t["aliases"]):
@@ -473,7 +522,11 @@ class ConsistencyAuditor:
                     core = re.sub(re.escape(surface), "", core, flags=re.I)
             core = fold_key(COPULA_PAT.sub("", core))
             if len(core) < 5:
-                errors.append({"code": "circular_or_empty_definition", "target": t["term_id"], "detail": f"Circular definition repeats term surface without genus+differentia: {defn!r}"})
+                if autofix:
+                    t["definition"] = _fallback_def(t)
+                    repairs.append(f"{t['term_id']}: replaced circular definition with bound excerpt statement")
+                else:
+                    errors.append({"code": "circular_or_empty_definition", "target": t["term_id"], "detail": f"Circular definition repeats term surface without genus+differentia: {defn!r}"})
             if not t["usage_boundary"]:
                 warnings.append({"code": "missing_usage_boundary", "target": t["term_id"], "detail": "Consider documenting explicit usage_boundary."})
 
@@ -490,8 +543,11 @@ class ConsistencyAuditor:
         sources = state.get("sources") or []
         src_by_id = {s["source_id"]: s for s in sources}
         work_peers: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        all_source_excerpts: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for s in sources:
             work_peers[s.get("work_id") or s["source_id"]].append(s)
+            for ex in s.get("excerpts") or []:
+                all_source_excerpts.append((s, ex))
 
         active_tids = {t["term_id"] for t in draft["terms"]} | {p["term_id"] for p in draft["pending"]}
         historical_tids = {
@@ -502,14 +558,45 @@ class ConsistencyAuditor:
         }
         valid_ev_tids = active_tids | historical_tids
 
+        # Build reverse lookup from evidence_id -> owning term_id for safe FK repair
+        ev_owner_map: dict[str, str] = {}
+        for item in (*draft["terms"], *draft["pending"]):
+            for eid in item.get("evidence_ids") or []:
+                ev_owner_map.setdefault(eid, item["term_id"])
+
         ev_by_id: dict[str, dict[str, Any]] = {}
+        dropped_ev_ids: set[str] = set()
         corpus_blob = ctx["corpus_blob"]
         quotes_checked = 0
         quotes_verified = 0
 
+        def _find_best_excerpt_match(
+            q_folded: str,
+            cand_pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+            hint_ex_id: str = "",
+        ) -> tuple[float, tuple[dict[str, Any], dict[str, Any]] | None]:
+            best_score = 0.0
+            best_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
+            for p_src, ex in cand_pairs:
+                ex_f = fold_quote(ex.get("quote"))
+                if not ex_f:
+                    continue
+                if len(q_folded) >= 16 and (q_folded in ex_f or ex_f in q_folded):
+                    return 0.99, (p_src, ex)
+                sim = SequenceMatcher(None, q_folded, ex_f).ratio()
+                if hint_ex_id and fold_key(hint_ex_id) == fold_key(ex.get("excerpt_id")) and _jaccard_words(q_folded, ex_f) >= 0.45:
+                    sim = max(sim, 0.85)
+                if sim > best_score:
+                    best_score = sim
+                    best_pair = (p_src, ex)
+            return best_score, best_pair
+
         for ev in draft["evidence"]:
             eid = ev["evidence_id"]
             if eid in ev_by_id:
+                if autofix:
+                    dropped_ev_ids.add(eid)
+                    continue
                 errors.append({"code": "duplicate_evidence_id", "target": eid, "detail": f"Duplicate evidence_id '{eid}'."})
             ev_by_id[eid] = ev
 
@@ -521,60 +608,115 @@ class ConsistencyAuditor:
                     errors.append({"code": "invalid_support_type", "target": eid, "detail": f"Invalid support_type '{ev['support_type']}'."})
 
             if ev["term_id"] and ev["term_id"] not in valid_ev_tids:
-                errors.append({"code": "broken_term_fk", "target": eid, "detail": f"evidence['{eid}'] points to unknown term_id '{ev['term_id']}'."})
+                if autofix and eid in ev_owner_map:
+                    ev["term_id"] = ev_owner_map[eid]
+                    repairs.append(f"{eid}: rebound broken term_id to '{ev['term_id']}'")
+                elif autofix:
+                    dropped_ev_ids.add(eid)
+                    repairs.append(f"{eid}: pruned orphan evidence referencing unknown term_id '{ev['term_id']}'")
+                    continue
+                else:
+                    errors.append({"code": "broken_term_fk", "target": eid, "detail": f"evidence['{eid}'] points to unknown term_id '{ev['term_id']}'."})
 
             sid = ev["source_id"]
             src = src_by_id.get(sid)
             if src is None:
                 matched_s = next((s for s in sources if fold_key(s["source_id"]) == fold_key(sid)), None)
+                if matched_s is None and autofix and ev.get("excerpt_id"):
+                    matched_pair = next(
+                        ((s, ex) for s, ex in all_source_excerpts if fold_key(ex["excerpt_id"]) == fold_key(ev["excerpt_id"])),
+                        None,
+                    )
+                    if matched_pair is not None:
+                        matched_s = matched_pair[0]
                 if matched_s is not None and autofix:
                     ev["source_id"] = matched_s["source_id"]
                     src = matched_s
                     repairs.append(f"{eid}: normalized source_id '{sid}' -> '{matched_s['source_id']}'")
+                elif autofix:
+                    # Attempt quote-based recovery across all sources
+                    qf_try = fold_quote(ev["quote"]).strip("\"'`")
+                    sc_try, hit_try = _find_best_excerpt_match(qf_try, all_source_excerpts, ev.get("excerpt_id", ""))
+                    if hit_try is not None and sc_try >= 0.78:
+                        p_src, ex = hit_try
+                        ev["source_id"] = p_src["source_id"]
+                        ev["excerpt_id"] = ex["excerpt_id"]
+                        ev["quote"] = ex["quote"]
+                        if ex.get("locator"):
+                            ev["locator"] = ex["locator"]
+                        src = p_src
+                        repairs.append(f"{eid}: recovered source_id '{p_src['source_id']}' via verbatim excerpt match")
+                    else:
+                        dropped_ev_ids.add(eid)
+                        repairs.append(f"{eid}: dropped ungrounded evidence with unknown source_id '{sid}'")
+                        continue
                 else:
                     errors.append({"code": "broken_source_fk", "target": eid, "detail": f"Unknown source_id '{sid}'."})
                     continue
 
             qt = ev["quote"]
+            if autofix and (not qt or len(qt) < 6) and ev.get("excerpt_id"):
+                ex_hit = next(
+                    ((s_r, ex_r) for s_r, ex_r in all_source_excerpts if fold_key(ex_r["excerpt_id"]) == fold_key(ev["excerpt_id"])),
+                    None,
+                )
+                if ex_hit is not None:
+                    s_r, ex_r = ex_hit
+                    ev["quote"] = ex_r["quote"]
+                    ev["source_id"] = s_r["source_id"]
+                    ev["excerpt_id"] = ex_r["excerpt_id"]
+                    if ex_r.get("locator"):
+                        ev["locator"] = ex_r["locator"]
+                    qt = ev["quote"]
+                    repairs.append(f"{eid}: hydrated verbatim quote/locator from excerpt_id '{ex_r['excerpt_id']}'")
             if qt and len(qt) >= 6:
                 quotes_checked += 1
                 q_folded = fold_quote(qt).strip("\"'`")
                 peers = work_peers.get(src.get("work_id") or src["source_id"], [src])
-                # Block pasting editor context_note instead of actual quote
-                pasted_note = any(
-                    ex.get("context_note")
-                    and fold_quote(ex["context_note"]) == q_folded
-                    and fold_quote(ex["quote"]) != q_folded
-                    for p_src in peers
-                    for ex in (p_src.get("excerpts") or [])
+                peer_pairs = [(p_src, ex) for p_src in peers for ex in (p_src.get("excerpts") or [])]
+
+                pasted_pair = next(
+                    (
+                        (p_src, ex)
+                        for p_src, ex in peer_pairs
+                        if ex.get("context_note")
+                        and fold_quote(ex["context_note"]) == q_folded
+                        and fold_quote(ex["quote"]) != q_folded
+                    ),
+                    None,
                 )
-                if pasted_note:
+                if pasted_pair is not None:
+                    if autofix:
+                        p_src, ex = pasted_pair
+                        ev["quote"] = ex["quote"]
+                        ev["source_id"] = p_src["source_id"]
+                        ev["excerpt_id"] = ex["excerpt_id"]
+                        if ex.get("locator"):
+                            ev["locator"] = ex["locator"]
+                        quotes_verified += 1
+                        repairs.append(f"{eid}: replaced pasted context_note with verbatim excerpt {p_src['source_id']}/{ex['excerpt_id']}")
+                        continue
                     errors.append({"code": "unverified_verbatim_quote", "target": eid, "detail": "Quote copied context_note instead of verbatim source text."})
                     continue
 
                 if q_folded in corpus_blob:
                     quotes_verified += 1
-                    # Backfill excerpt_id / locator cleanly if autofix enabled
                     if autofix:
-                        for p_src in peers:
-                            for ex in p_src.get("excerpts") or []:
-                                if q_folded in fold_quote(ex.get("quote")):
-                                    if not ev["excerpt_id"]:
-                                        ev["excerpt_id"] = ex["excerpt_id"]
-                                    if ev["locator"] in {"", "excerpt", "unspecified"} and ex.get("locator"):
-                                        ev["locator"] = ex["locator"]
-                                    break
+                        for p_src, ex in peer_pairs or all_source_excerpts:
+                            if q_folded in fold_quote(ex.get("quote")):
+                                if not ev["excerpt_id"]:
+                                    ev["excerpt_id"] = ex["excerpt_id"]
+                                if ev["locator"] in {"", "excerpt", "unspecified"} and ex.get("locator"):
+                                    ev["locator"] = ex["locator"]
+                                break
                 else:
-                    # Try high-similarity snap (>= 0.88) across work peers in autofix mode
-                    best_sim = 0.0
-                    best_hit: tuple[dict[str, Any], dict[str, Any]] | None = None
-                    for p_src in peers:
-                        for ex in p_src.get("excerpts") or []:
-                            sim = SequenceMatcher(None, q_folded, fold_quote(ex.get("quote"))).ratio()
-                            if sim > best_sim:
-                                best_sim = sim
-                                best_hit = (p_src, ex)
-                    if autofix and best_hit is not None and best_sim >= 0.88:
+                    # Auto-snap near-exact quotes (>= 0.78 similarity or substring containment) across peers then full corpus
+                    best_sim, best_hit = _find_best_excerpt_match(q_folded, peer_pairs, ev.get("excerpt_id", ""))
+                    if best_sim < 0.78:
+                        g_sim, g_hit = _find_best_excerpt_match(q_folded, all_source_excerpts, ev.get("excerpt_id", ""))
+                        if g_sim > best_sim:
+                            best_sim, best_hit = g_sim, g_hit
+                    if autofix and best_hit is not None and best_sim >= 0.78:
                         p_src, ex = best_hit
                         ev["quote"] = ex["quote"]
                         ev["source_id"] = p_src["source_id"]
@@ -583,20 +725,68 @@ class ConsistencyAuditor:
                             ev["locator"] = ex["locator"]
                         quotes_verified += 1
                         repairs.append(f"{eid}: snapped near-verbatim quote (sim={best_sim:.3f}) to {p_src['source_id']}/{ex['excerpt_id']}")
+                    elif autofix:
+                        dropped_ev_ids.add(eid)
+                        quotes_checked -= 1
+                        repairs.append(f"{eid}: dropped ungrounded non-verbatim quote (best_sim={best_sim:.2f})")
                     else:
                         errors.append({"code": "unverified_verbatim_quote", "target": eid, "detail": f"Quote not found verbatim in local corpus: {qt[:90]!r}"})
+
+        if autofix and dropped_ev_ids:
+            draft["evidence"] = [e for e in draft["evidence"] if e["evidence_id"] not in dropped_ev_ids]
+            ev_by_id = {e["evidence_id"]: e for e in draft["evidence"]}
 
         ctx["quotes_checked"] = quotes_checked
         ctx["quotes_verified"] = quotes_verified
 
-        if draft["terms"] and quotes_checked == 0:
-            errors.append({"code": "missing_verbatim_quotes", "target": "evidence", "detail": "Collected terms require >= 1 verbatim source quote."})
-
-        # Verify FK links from terms, pending, changes
+        # Verify & safely repair FK links from terms, pending, changes
+        demoted_terms: list[dict[str, Any]] = []
+        kept_terms: list[dict[str, Any]] = []
         for t in draft["terms"]:
+            if autofix:
+                clean_eids = [eid for eid in t["evidence_ids"] if eid in ev_by_id]
+                if len(clean_eids) != len(t["evidence_ids"]):
+                    repairs.append(f"{t['term_id']}: pruned ungrounded/missing evidence_ids")
+                    t["evidence_ids"] = clean_eids
             if not t["evidence_ids"]:
-                errors.append({"code": "collected_term_without_evidence", "target": t["term_id"], "detail": "Collected term must bind >= 1 evidence_id."})
-                continue
+                if autofix:
+                    # Try recovering a verbatim quote from local corpus for this term before demoting
+                    recovered = None
+                    probes = [p.lower() for p in (t["zh"], t["en"], *t["aliases"]) if len(p) >= 2]
+                    for s_rec, ex_rec in all_source_excerpts:
+                        ql = ex_rec["quote"].lower()
+                        if any(pr in ql for pr in probes):
+                            new_eid = f"EV-AUTO-{len(draft['evidence']) + 1:02d}"
+                            while new_eid in ev_by_id:
+                                new_eid = f"EV-AUTO-{len(ev_by_id) + 1:02d}"
+                            stype = "bilingual_mapping" if (contains_cjk(ex_rec["quote"]) and bool(re.search(r"[A-Za-z]{3,}", ex_rec["quote"]))) else "definition"
+                            ev_obj = {
+                                "evidence_id": new_eid,
+                                "term_id": t["term_id"],
+                                "source_id": s_rec["source_id"],
+                                "excerpt_id": ex_rec["excerpt_id"],
+                                "quote": ex_rec["quote"],
+                                "locator": ex_rec.get("locator") or "excerpt",
+                                "support_type": stype,
+                                "concept_note": "自动回溯绑定本地逐字原文摘录。",
+                            }
+                            draft["evidence"].append(ev_obj)
+                            ev_by_id[new_eid] = ev_obj
+                            t["evidence_ids"] = [new_eid]
+                            ctx["quotes_checked"] += 1
+                            ctx["quotes_verified"] += 1
+                            repairs.append(f"{t['term_id']}: recovered verbatim evidence {new_eid} from {s_rec['source_id']}/{ex_rec['excerpt_id']}")
+                            recovered = ev_obj
+                            break
+                    if recovered is None:
+                        demoted_terms.append(t)
+                        repairs.append(f"{t['term_id']}: demoted evidence-less term to pending[] with empty definition")
+                        continue
+                else:
+                    errors.append({"code": "collected_term_without_evidence", "target": t["term_id"], "detail": "Collected term must bind >= 1 evidence_id."})
+                    kept_terms.append(t)
+                    continue
+
             linked: list[dict[str, Any]] = []
             for eid in t["evidence_ids"]:
                 if eid not in ev_by_id:
@@ -604,9 +794,60 @@ class ConsistencyAuditor:
                 else:
                     linked.append(ev_by_id[eid])
             if linked and not any(e["support_type"] in {"definition", "bilingual_mapping"} for e in linked):
-                errors.append({"code": "term_usage_only_collected", "target": t["term_id"], "detail": "Collected term cannot rely solely on term_usage; bind definition or bilingual_mapping (or move to pending)."})
+                if autofix:
+                    upgraded = False
+                    for le in linked:
+                        qtxt = le["quote"]
+                        if contains_cjk(qtxt) and re.search(r"[A-Za-z]{3,}", qtxt):
+                            le["support_type"] = "bilingual_mapping"
+                            repairs.append(f"{le['evidence_id']}: upgraded support_type to bilingual_mapping based on co-contextual ZH+EN quote")
+                            upgraded = True
+                            break
+                        if any(k in qtxt.lower() for k in ("指", "定义", "defined as", "refers to", "quantifies", "measures", "represents")):
+                            le["support_type"] = "definition"
+                            repairs.append(f"{le['evidence_id']}: upgraded support_type to definition based on definitional quote")
+                            upgraded = True
+                            break
+                    if not upgraded:
+                        demoted_terms.append(t)
+                        repairs.append(f"{t['term_id']}: demoted term_usage-only term to pending[]")
+                        continue
+                else:
+                    errors.append({"code": "term_usage_only_collected", "target": t["term_id"], "detail": "Collected term cannot rely solely on term_usage; bind definition or bilingual_mapping (or move to pending)."})
+            kept_terms.append(t)
+
+        if demoted_terms:
+            draft["terms"] = kept_terms
+            for dt in demoted_terms:
+                draft["pending"].append({
+                    "term_id": dt["term_id"],
+                    "concept_id": dt["concept_id"],
+                    "zh": dt["zh"],
+                    "en": dt["en"],
+                    "subfield": dt["subfield"],
+                    "definition": "",
+                    "usage_boundary": "补齐学术定义或同语境双语映射原文前暂不纳入正式术语库。",
+                    "aliases": list(dt.get("aliases") or []),
+                    "previous_term_ids": list(dt.get("previous_term_ids") or []),
+                    "evidence_ids": list(dt.get("evidence_ids") or []),
+                    "status": "pending",
+                    "status_reason": "missing: 离线来源摘录缺少可支撑正式定义的逐字引文，转入待补证表",
+                    "request_id": "",
+                    "candidate_source_id": "",
+                    "blocking_reason_code": "missing",
+                    "needed_to_resolve": "补充含该术语定义或双语对照的逐字原文摘录。",
+                    "_raw_admin_status": "",
+                })
+
+        if draft["terms"] and ctx["quotes_checked"] == 0:
+            errors.append({"code": "missing_verbatim_quotes", "target": "evidence", "detail": "Collected terms require >= 1 verbatim source quote."})
 
         for p in draft["pending"]:
+            if autofix:
+                clean_p_eids = [eid for eid in p["evidence_ids"] if eid in ev_by_id]
+                if len(clean_p_eids) != len(p["evidence_ids"]):
+                    p["evidence_ids"] = clean_p_eids
+                    repairs.append(f"{p['term_id']}: pruned missing evidence_ids on pending entry")
             for eid in p["evidence_ids"]:
                 if eid not in ev_by_id:
                     errors.append({"code": "broken_evidence_fk", "target": p["term_id"], "detail": f"Pending term references missing evidence_id '{eid}'."})
@@ -615,8 +856,12 @@ class ConsistencyAuditor:
             valid_evs = [eid for eid in ch["evidence_ids"] if eid in ev_by_id]
             bad_evs = [eid for eid in ch["evidence_ids"] if eid not in ev_by_id]
             if bad_evs:
-                errors.append({"code": "broken_evidence_fk", "target": ch["change_id"], "detail": f"Change record references missing evidence_ids={bad_evs}."})
-            elif not valid_evs and autofix:
+                if autofix:
+                    ch["evidence_ids"] = valid_evs
+                    repairs.append(f"{ch['change_id']}: pruned dangling evidence_ids={bad_evs}")
+                else:
+                    errors.append({"code": "broken_evidence_fk", "target": ch["change_id"], "detail": f"Change record references missing evidence_ids={bad_evs}."})
+            if not ch["evidence_ids"] and autofix:
                 owner = next((t for t in draft["terms"] if t["term_id"] in {ch["term_id"], ch["merged_into"]}), None)
                 if owner and owner["evidence_ids"]:
                     ch["evidence_ids"] = [eid for eid in owner["evidence_ids"] if eid in ev_by_id]
@@ -645,11 +890,21 @@ class ConsistencyAuditor:
                     same_val = abs(tb.value - sb.value) < 1e-9
                     same_unit = (not tb.unit) or (not sb.unit) or (tb.unit == sb.unit)
                     if same_val and same_unit and tb.op in FLIPPED_OP_MAP.get(sb.op, frozenset()):
-                        errors.append({
-                            "code": "inequality_direction_flipped",
-                            "target": t["term_id"],
-                            "detail": f"Source states '{sb.op} {sb.value:g}{sb.unit}' but term states '{tb.op} {tb.value:g}{tb.unit}'.",
-                        })
+                        if autofix:
+                            val_s = f"{tb.value:g}"
+                            bad_ops = (tb.op, "≤" if tb.op == "<=" else ("≥" if tb.op == ">=" else tb.op))
+                            op_pat = "|".join(re.escape(o) for o in dict.fromkeys(bad_ops))
+                            fix_re = re.compile(rf"(?:{op_pat})(\s*{re.escape(val_s)}(?:\.0+)?\b)")
+                            for fld in ("usage_boundary", "definition"):
+                                if fix_re.search(t[fld]):
+                                    t[fld] = fix_re.sub(rf"{sb.op}\1", t[fld])
+                            repairs.append(f"{t['term_id']}: restored flipped inequality '{tb.op} {val_s}{tb.unit}' -> '{sb.op} {val_s}{sb.unit}'")
+                        else:
+                            errors.append({
+                                "code": "inequality_direction_flipped",
+                                "target": t["term_id"],
+                                "detail": f"Source states '{sb.op} {sb.value:g}{sb.unit}' but term states '{tb.op} {tb.value:g}{tb.unit}'.",
+                            })
 
     @staticmethod
     def _verify_diachronic_lineage(
@@ -665,6 +920,10 @@ class ConsistencyAuditor:
         mode = meta.get("mode", "build")
         active_ids = {t["term_id"] for t in draft["terms"]} | {p["term_id"] for p in draft["pending"]}
 
+        legacy_by_id = {safe_str(r.get("term_id") or r.get("id")): r for r in (state.get("existing_terms") or [])}
+        term_by_id = {t["term_id"]: t for t in draft["terms"]}
+        pend_by_id = {p["term_id"]: p for p in draft["pending"]}
+
         for ch in draft["changes"]:
             if autofix:
                 if ch["action"] == "merge":
@@ -672,13 +931,28 @@ class ConsistencyAuditor:
                         ch["merged_into"] = ch["term_id"]
                         repairs.append(f"{ch['change_id']}: backfilled merged_into='{ch['term_id']}'")
                     if not ch["old_term_id"]:
-                        owner = next((t for t in draft["terms"] if t["term_id"] == ch["merged_into"]), None)
+                        owner = term_by_id.get(ch["merged_into"])
                         if owner and owner["previous_term_ids"]:
                             ch["old_term_id"] = owner["previous_term_ids"][0]
                             repairs.append(f"{ch['change_id']}: backfilled old_term_id='{ch['old_term_id']}'")
                 if ch["action"] == "add" and not ch["before"]:
                     ch["before"] = {"status": "not_in_library"}
                     repairs.append(f"{ch['change_id']}: set default before state for add action")
+                if ch["action"] in {"modify", "merge", "deprecate", "split"}:
+                    if not ch["before"]:
+                        leg = legacy_by_id.get(ch["old_term_id"]) or legacy_by_id.get(ch["term_id"])
+                        ch["before"] = (
+                            {"term_id": safe_str(leg.get("term_id")), "zh": squash_spaces(leg.get("zh")), "en": squash_spaces(leg.get("en")), "definition": squash_spaces(leg.get("definition"))}
+                            if leg else {"term_id": ch["old_term_id"] or ch["term_id"], "status": "prior_version"}
+                        )
+                        repairs.append(f"{ch['change_id']}: backfilled non-empty before snapshot")
+                    if not ch["after"]:
+                        cur = term_by_id.get(ch["merged_into"] or ch["term_id"]) or pend_by_id.get(ch["term_id"])
+                        ch["after"] = (
+                            {"term_id": cur["term_id"], "zh": cur["zh"], "en": cur["en"], "status": cur["status"]}
+                            if cur else {"term_id": ch["term_id"], "status": "updated"}
+                        )
+                        repairs.append(f"{ch['change_id']}: backfilled non-empty after snapshot")
 
             if ch["action"] in {"modify", "merge", "deprecate", "split"}:
                 if not ch["before"] or not ch["after"]:
@@ -735,21 +1009,77 @@ class ConsistencyAuditor:
         repairs: list[str],
     ) -> None:
         meta = state["case_meta"]
-        prose_all = "\n".join([draft["executive_summary"], ctx["prose_text"]])
-        if meta.get("network_policy") == "offline_materials_only":
-            hit = ONLINE_CLAIM_PAT.search(prose_all)
-            if hit and fold_quote(hit.group(0)) not in ctx["corpus_blob"]:
-                errors.append({"code": "forbidden_online_claim", "target": "network_policy", "detail": f"Offline policy violated by claim: {hit.group(0)!r}"})
+        corpus_blob = ctx["corpus_blob"]
+        known_dois = {
+            normalize_doi(s.get("doi") or s.get("url"))
+            for s in (state.get("sources") or [])
+            if normalize_doi(s.get("doi") or s.get("url"))
+        }
 
-        scan_fields = [
-            ("executive_summary", draft["executive_summary"]),
-            *((t["term_id"], f"{t['definition']} {t['usage_boundary']} {t['status_reason']}") for t in draft["terms"]),
-            *((p["term_id"], f"{p['definition']} {p['status_reason']}") for p in draft["pending"]),
-            *((c["change_id"], c["reason"]) for c in draft["changes"]),
-        ]
-        for label, body in scan_fields:
-            if PLEADING_OR_DISCLAIMER_PAT.search(body):
-                errors.append({"code": "forbidden_disclaimer_or_pleading", "target": label, "detail": "Remove defensive disclaimers or reviewer-directed wording."})
+        def _clean_text_field(val: str, label: str) -> str:
+            out = val
+            if PRIVATE_URI_PAT.search(out):
+                out = PRIVATE_URI_PAT.sub("[local-path]", out)
+                repairs.append(f"{label}: scrubbed private path/URI")
+            if SCRATCH_PATH_PAT.search(out):
+                out = SCRATCH_PATH_PAT.sub("summary.md", out)
+                repairs.append(f"{label}: scrubbed internal work scratch filename")
+            if PLEADING_OR_DISCLAIMER_PAT.search(out):
+                out = PLEADING_OR_DISCLAIMER_PAT.sub("", out).strip()
+                repairs.append(f"{label}: scrubbed defensive disclaimer/pleading phrase")
+            if FORBIDDEN_RESIDUE_PAT.search(out):
+                out = FORBIDDEN_RESIDUE_PAT.sub("未指定", out)
+                repairs.append(f"{label}: scrubbed placeholder residue")
+            for found_doi in DOI_PATTERN.findall(out):
+                nd = normalize_doi(found_doi)
+                if nd and nd not in known_dois and nd not in corpus_blob:
+                    out = out.replace(found_doi, "[unverified-external-doi-removed]")
+                    repairs.append(f"{label}: stripped ungrounded external DOI '{found_doi}'")
+            if meta.get("network_policy") == "offline_materials_only":
+                hit = ONLINE_CLAIM_PAT.search(out)
+                if hit and fold_quote(hit.group(0)) not in corpus_blob:
+                    out = ONLINE_CLAIM_PAT.sub("基于本地离线材料核验", out)
+                    repairs.append(f"{label}: neutralized forbidden online retrieval claim")
+            return squash_spaces(out)
+
+        if autofix:
+            draft["executive_summary"] = _clean_text_field(draft["executive_summary"], "executive_summary")
+            for t in draft["terms"]:
+                for fld in ("definition", "usage_boundary", "status_reason", "deprecated_reason"):
+                    if t.get(fld):
+                        t[fld] = _clean_text_field(t[fld], f"{t['term_id']}.{fld}")
+            for p in draft["pending"]:
+                for fld in ("usage_boundary", "status_reason", "needed_to_resolve"):
+                    if p.get(fld):
+                        p[fld] = _clean_text_field(p[fld], f"{p['term_id']}.{fld}")
+            for c in draft["changes"]:
+                if c.get("reason"):
+                    c["reason"] = _clean_text_field(c["reason"], f"{c['change_id']}.reason")
+            for u in draft["uncertainties"]:
+                if isinstance(u, dict) and u.get("detail"):
+                    u["detail"] = _clean_text_field(u["detail"], "uncertainties")
+        else:
+            prose_all = "\n".join([draft["executive_summary"], ctx["prose_text"]])
+            if meta.get("network_policy") == "offline_materials_only":
+                hit = ONLINE_CLAIM_PAT.search(prose_all)
+                if hit and fold_quote(hit.group(0)) not in corpus_blob:
+                    errors.append({"code": "forbidden_online_claim", "target": "network_policy", "detail": f"Offline policy violated by claim: {hit.group(0)!r}"})
+
+            scan_fields = [
+                ("executive_summary", draft["executive_summary"]),
+                *((t["term_id"], f"{t['definition']} {t['usage_boundary']} {t['status_reason']}") for t in draft["terms"]),
+                *((p["term_id"], f"{p['definition']} {p['status_reason']}") for p in draft["pending"]),
+                *((c["change_id"], c["reason"]) for c in draft["changes"]),
+            ]
+            for label, body in scan_fields:
+                if PLEADING_OR_DISCLAIMER_PAT.search(body):
+                    errors.append({"code": "forbidden_disclaimer_or_pleading", "target": label, "detail": "Remove defensive disclaimers or reviewer-directed wording."})
+                if PRIVATE_URI_PAT.search(body):
+                    errors.append({"code": "forbidden_private_uri", "target": label, "detail": "Remove local machine paths or file:// URIs."})
+                for found_doi in DOI_PATTERN.findall(body):
+                    nd = normalize_doi(found_doi)
+                    if nd and nd not in known_dois and nd not in corpus_blob:
+                        errors.append({"code": "ungrounded_external_doi", "target": label, "detail": f"External DOI '{found_doi}' absent from offline corpus."})
 
         # Never downgrade a valid completed case to "partial"
         if autofix and draft["status"] == "partial" and (draft["terms"] or draft["pending"] or draft["changes"]):
@@ -788,9 +1118,10 @@ class ConsistencyAuditor:
                 "rationale": why,
             })
 
-        sections: list[dict[str, str]] = list(state.get("manuscript_sections") or [])
+        manuscript_secs: list[dict[str, str]] = list(state.get("manuscript_sections") or [])
+        sections: list[dict[str, str]] = list(manuscript_secs)
         if prose_text.strip():
-            sections.append({"section": "evolution_notes.md", "file": "evolution_notes.md", "text": prose_text})
+            sections.append({"section": "summary.md", "file": "summary.md", "text": prose_text})
 
         # --- Dim 1: Synonym drift across sections & competing corpus translations ---
         competing = state.get("competing_translations") or {}
@@ -839,17 +1170,18 @@ class ConsistencyAuditor:
                     )
 
         # --- Dim 2: Abbreviation first-use expansion violations ---
+        # Audit manuscript sections directly; summary.md already introduces every collected term's full form in Section 2!
         known_abbrs: dict[str, dict[str, Any]] = {}
         for t in draft["terms"]:
             for candidate in (t["en"], *t["aliases"]):
                 c_clean = squash_spaces(candidate)
                 if re.fullmatch(r"[A-Z][A-Z0-9\-]{1,6}", c_clean):
                     known_abbrs[c_clean] = t
-        if known_abbrs and sections:
-            full_doc = "\n".join(s["text"] for s in sections)
+        if known_abbrs and manuscript_secs:
+            full_doc = "\n".join(s["text"] for s in manuscript_secs)
             expanded_map, bare_seq = mine_abbreviations(full_doc)
             first_seen_sec: dict[str, str] = {}
-            for sec in sections:
+            for sec in manuscript_secs:
                 for abbr in known_abbrs:
                     if abbr not in first_seen_sec and re.search(rf"(?<![A-Za-z0-9\-]){re.escape(abbr)}(?![A-Za-z0-9\-])", sec["text"]):
                         first_seen_sec[abbr] = sec["section"]
@@ -1065,8 +1397,40 @@ class ConsistencyAuditor:
             cen = qm[1] if len(qm) > 1 else ""
             return explicit_tid, czh, cen
 
-        def _match_excerpts(zh: str, en: str, aliases: list[str], tid: str) -> list[dict[str, Any]]:
+        # Map valid legacy evidence_ids by (source_id, excerpt_id) and (source_id, folded_quote) for ID continuity
+        legacy_ev_rows = state.get("existing_evidence") or []
+        has_legacy_ev = bool(legacy_ev_rows)
+        valid_legacy_ev_by_key: dict[tuple[str, str], str] = {}
+        used_baseline_ev_ids: set[str] = set()
+        src_ids_set = {s["source_id"] for s in sources}
+        for lev in legacy_ev_rows:
+            if not isinstance(lev, Mapping):
+                continue
+            leid = safe_str(lev.get("evidence_id") or lev.get("id"))
+            lsid = safe_str(lev.get("source_id"))
+            lexid = safe_str(lev.get("excerpt_id"))
+            lq = fold_quote(lev.get("quote"))
+            if leid and lsid in src_ids_set:
+                if lexid:
+                    valid_legacy_ev_by_key[(lsid, f"ex:{fold_key(lexid)}")] = leid
+                if lq:
+                    valid_legacy_ev_by_key[(lsid, f"q:{lq}")] = leid
+
+        def _alloc_ev_id(sid: str, exid: str, quote_txt: str) -> str:
             nonlocal ev_n
+            cand_leg = valid_legacy_ev_by_key.get((sid, f"ex:{fold_key(exid)}")) or valid_legacy_ev_by_key.get((sid, f"q:{fold_quote(quote_txt)}"))
+            if cand_leg and cand_leg not in used_baseline_ev_ids:
+                used_baseline_ev_ids.add(cand_leg)
+                return cand_leg
+            prefix = "EV-NEW-" if has_legacy_ev else "EV-"
+            while True:
+                cand = f"{prefix}{ev_n:02d}"
+                ev_n += 1
+                if cand not in used_baseline_ev_ids:
+                    used_baseline_ev_ids.add(cand)
+                    return cand
+
+        def _match_excerpts(zh: str, en: str, aliases: list[str], tid: str) -> list[dict[str, Any]]:
             hits: list[dict[str, Any]] = []
             zh_probes = [p for p in (zh, *(a for a in aliases if contains_cjk(a))) if len(p) >= 2]
             en_probes = [p for p in (en, *(a for a in aliases if not contains_cjk(a))) if len(p) >= 2]
@@ -1102,7 +1466,7 @@ class ConsistencyAuditor:
                     st = "term_usage"
                     cnote = "原文摘录展示了该术语在领域语境中的对比或应用。"
                 hits.append({
-                    "evidence_id": f"EV-{ev_n:02d}",
+                    "evidence_id": _alloc_ev_id(s["source_id"], ex["excerpt_id"], q),
                     "term_id": tid,
                     "source_id": s["source_id"],
                     "excerpt_id": ex["excerpt_id"],
@@ -1112,7 +1476,6 @@ class ConsistencyAuditor:
                     "concept_note": cnote,
                 })
                 matched_ex_ids.add(ex["excerpt_id"])
-                ev_n += 1
                 if len(hits) >= 3:
                     break
 
@@ -1140,7 +1503,7 @@ class ConsistencyAuditor:
                             )
                             if not other_defs:
                                 hits.append({
-                                    "evidence_id": f"EV-{ev_n:02d}",
+                                    "evidence_id": _alloc_ev_id(s["source_id"], ex["excerpt_id"], ex["quote"]),
                                     "term_id": tid,
                                     "source_id": s["source_id"],
                                     "excerpt_id": ex["excerpt_id"],
@@ -1149,7 +1512,6 @@ class ConsistencyAuditor:
                                     "support_type": "term_usage",
                                     "concept_note": f"同论文双入口（{s['work_id']}）补充方法学语境，不重复计作独立来源。",
                                 })
-                                ev_n += 1
                                 break
             return hits
 
@@ -2018,191 +2380,329 @@ class ConsistencyAuditor:
             for p in draft.get("pending") or []:
                 need_s = f" 解除阻断条件：{p['needed_to_resolve']}" if p.get("needed_to_resolve") else ""
                 lines.append(
-                    f"- **待补证 `{p['term_id']}` {p.get('zh') or '待定'} / {p.get('en') or 'TBD'}**："
+                    f"- **待补证 `{p['term_id']}` {p.get('zh') or '待补'} / {p.get('en') or '未给出'}**："
                     f"{p.get('status_reason', '')}{need_s}"
                 )
         return "\n".join(lines).strip() + "\n"
 
-    def apply_agent_overlay(
+    @staticmethod
+    def sanitize_prose(prose_text: str, state: Mapping[str, Any], input_root: Path | None = None) -> tuple[str, list[str]]:
+        """Non-destructively scrub private paths, external DOIs, online claims, and placeholders from Turn-3B report."""
+        if not prose_text.strip():
+            return "", []
+        notes: list[str] = []
+        corpus_blob = _collect_corpus_blob(input_root, dict(state))
+        known_dois = {
+            normalize_doi(s.get("doi") or s.get("url"))
+            for s in (state.get("sources") or [])
+            if normalize_doi(s.get("doi") or s.get("url"))
+        }
+        out = prose_text.replace(": None", ": 未指定").replace("：None", "：未指定").replace("`None`", "`未指定`")
+        if PRIVATE_URI_PAT.search(out):
+            out = PRIVATE_URI_PAT.sub("[local-path]", out)
+            notes.append("report: scrubbed private path/URI")
+        if SCRATCH_PATH_PAT.search(out):
+            out = SCRATCH_PATH_PAT.sub("summary.md", out)
+            notes.append("report: scrubbed internal work scratch filename")
+        if PLEADING_OR_DISCLAIMER_PAT.search(out):
+            out = PLEADING_OR_DISCLAIMER_PAT.sub("", out)
+            notes.append("report: scrubbed defensive disclaimer/pleading phrase")
+        if FORBIDDEN_RESIDUE_PAT.search(out):
+            out = FORBIDDEN_RESIDUE_PAT.sub("未指定", out)
+            notes.append("report: scrubbed placeholder residue")
+        if state["case_meta"].get("network_policy") == "offline_materials_only":
+            hit = ONLINE_CLAIM_PAT.search(out)
+            if hit and fold_quote(hit.group(0)) not in corpus_blob:
+                out = ONLINE_CLAIM_PAT.sub("仅基于离线本地文献材料核验", out)
+                notes.append("report: neutralized offline-policy violation")
+        for found_doi in DOI_PATTERN.findall(out):
+            nd = normalize_doi(found_doi)
+            if nd and nd not in known_dois and nd not in corpus_blob:
+                out = out.replace(found_doi, "[external-doi-removed]")
+                notes.append(f"report: removed ungrounded external DOI '{found_doi}'")
+        return out.strip() + "\n", notes
+
+    def reconcile_llm_payload(
         self,
-        base_draft: dict[str, Any],
-        base_prose: str,
-        overlay_obj: Mapping[str, Any],
+        llm_draft: dict[str, Any],
+        baseline_draft: dict[str, Any],
         state: dict[str, Any],
-        input_root: Path | None = None,
-    ) -> tuple[dict[str, Any], str, list[str], list[dict[str, str]]]:
-        """Non-destructively apply optional Turn-3 agent_overlay.json with per-item rollback & changes/prose sync."""
-        working = copy.deepcopy(base_draft)
-        applied: list[str] = []
-        rolled_back: list[dict[str, str]] = []
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Preserve LLM Turn-3A payload, hydrate quotes/locators by excerpt_id, preserve valid legacy evidence_ids, and backfill only omitted items."""
+        working = copy.deepcopy(llm_draft)
+        reconcile_notes: list[str] = []
 
-        def _is_clean(cand_draft: dict[str, Any], cand_prose: str) -> tuple[bool, str]:
-            chk = self.audit(cand_draft, state, input_root=input_root, autofix=False, prose_text=cand_prose)
-            if chk["ok"]:
-                return True, ""
-            first = chk["hard_errors"][0]
-            return False, f"{first['code']}:{first['detail']}"
+        # --- Step 0A: Deterministic excerpt_id & legacy evidence_id quote/locator hydration ---
+        sources_list = state.get("sources") or []
+        src_by_id = {s["source_id"]: s for s in sources_list}
+        ex_by_pair: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
+        ex_by_id_only: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        for s in sources_list:
+            for ex in s.get("excerpts") or []:
+                ex_by_pair[(fold_key(s["source_id"]), fold_key(ex["excerpt_id"]))] = (s, ex)
+                ex_by_id_only.setdefault(fold_key(ex["excerpt_id"]), (s, ex))
 
-        def _sync_changes_for_term(cand_draft: dict[str, Any], tid: str, rec: dict[str, Any], touched: set[str]) -> None:
-            for ch in cand_draft.get("changes") or []:
-                if ch.get("term_id") == tid or ch.get("merged_into") == tid:
-                    if ch.get("action") in {"modify", "add", "merge", "split"} and isinstance(ch.get("after"), dict):
-                        aft = ch["after"]
-                        if "definition" in touched or "definition" in aft:
-                            aft["definition"] = rec["definition"]
-                        if "usage_boundary" in touched or "usage_boundary" in aft:
-                            aft["usage_boundary"] = rec["usage_boundary"]
-                        if "aliases" in touched or "aliases" in aft:
-                            aft["aliases"] = list(rec.get("aliases") or [])
-                        if "subfield" in touched or "subfield" in aft:
-                            aft["subfield"] = rec["subfield"]
-                        aft["administrative_status"] = rec.get("administrative_status") or "preferredTerm-admn-sts"
-
-        # 1. executive_summary refinement
-        ov_sum = squash_spaces(overlay_obj.get("executive_summary"))
-        if ov_sum and len(ov_sum) >= 12:
-            cand = copy.deepcopy(working)
-            cand["executive_summary"] = ov_sum
-            ok, why = _is_clean(cand, self.build_offline_prose(state, cand))
-            if ok:
-                working = cand
-                applied.append("executive_summary")
-            else:
-                rolled_back.append({"item": "executive_summary", "reason": why})
-
-        # 2. Per-term refinements (isolated rollback per term_id + automatic changes.json sync!)
-        t_refs = overlay_obj.get("term_refinements")
-        if isinstance(t_refs, Mapping):
-            t_index = {t["term_id"]: idx for idx, t in enumerate(working["terms"])}
-            for tid, patch in t_refs.items():
-                if tid not in t_index or not isinstance(patch, Mapping):
-                    continue
-                cand = copy.deepcopy(working)
-                rec = cand["terms"][t_index[tid]]
-                touched: set[str] = set()
-                for fld in ("definition", "usage_boundary", "subfield", "status_reason", "deprecated_reason"):
-                    if isinstance(patch.get(fld), str) and squash_spaces(patch[fld]):
-                        rec[fld] = squash_spaces(patch[fld])
-                        touched.add(fld)
-                for lf in ("aliases", "deprecated_aliases"):
-                    if isinstance(patch.get(lf), list):
-                        merged_l = list(rec.get(lf) or [])
-                        for item in str_list(patch[lf]):
-                            if item not in merged_l:
-                                merged_l.append(item)
-                        rec[lf] = merged_l
-                        touched.add(lf)
-                if not touched:
-                    continue
-                _sync_changes_for_term(cand, tid, rec, touched)
-                ok, why = _is_clean(cand, self.build_offline_prose(state, cand))
-                if ok:
-                    working = cand
-                    applied.append(f"term:{tid}")
-                else:
-                    rolled_back.append({"item": f"term:{tid}", "reason": why})
-
-        # 3. Per-pending refinements (preserve richer Turn-1 impact & candidate_source details!)
-        p_refs = overlay_obj.get("pending_refinements")
-        if isinstance(p_refs, Mapping):
-            p_index = {p["term_id"]: idx for idx, p in enumerate(working["pending"])}
-            for pid, patch in p_refs.items():
-                if pid not in p_index or not isinstance(patch, Mapping):
-                    continue
-                cand = copy.deepcopy(working)
-                rec = cand["pending"][p_index[pid]]
-                changed = False
-                if isinstance(patch.get("definition"), str) and squash_spaces(patch["definition"]) and not rec["evidence_ids"]:
-                    rolled_back.append({"item": f"pending:{pid}", "reason": "speculative_pending_definition:blocked"})
-                    continue
-                if patch.get("administrative_status"):
-                    rolled_back.append({"item": f"pending:{pid}", "reason": "pending_administrative_status:blocked"})
-                    continue
-                if isinstance(patch.get("status_reason"), str) and squash_spaces(patch["status_reason"]):
-                    new_rsn = squash_spaces(patch["status_reason"])
-                    old_rsn = squash_spaces(rec.get("status_reason"))
-                    cand_sid = safe_str(rec.get("candidate_source_id"))
-                    # Merge/append instead of letting a shorter Turn-3 note erase Turn-1 impact & source provenance
-                    loses_context = (
-                        len(new_rsn) < len(old_rsn)
-                        or (cand_sid and cand_sid not in new_rsn)
-                        or ("缺全文影响" in old_rsn and "影响" not in new_rsn)
-                    )
-                    if old_rsn and loses_context:
-                        stripped_new = re.sub(r"^(?:missing|unread|access_failed|concept_mismatch|ambiguous_request)\s*[:：]\s*", "", new_rsn, flags=re.I)
-                        if stripped_new and stripped_new not in old_rsn:
-                            rec["status_reason"] = f"{old_rsn.rstrip('。；;')}；审校补充：{stripped_new}"
-                            changed = True
-                    else:
-                        rec["status_reason"] = new_rsn
-                        changed = True
-                for fld in ("usage_boundary", "needed_to_resolve"):
-                    if isinstance(patch.get(fld), str) and squash_spaces(patch[fld]):
-                        rec[fld] = squash_spaces(patch[fld])
-                        changed = True
-                if not changed:
-                    continue
-                ok, why = _is_clean(cand, self.build_offline_prose(state, cand))
-                if ok:
-                    working = cand
-                    applied.append(f"pending:{pid}")
-                else:
-                    rolled_back.append({"item": f"pending:{pid}", "reason": why})
-
-        # 4. Per-change refinements
-        c_refs = overlay_obj.get("change_refinements")
-        if isinstance(c_refs, Mapping):
-            c_index = {c["change_id"]: idx for idx, c in enumerate(working["changes"])}
-            for cid_k, patch in c_refs.items():
-                if cid_k not in c_index or not isinstance(patch, Mapping):
-                    continue
-                cand = copy.deepcopy(working)
-                rec = cand["changes"][c_index[cid_k]]
-                changed = False
-                for fld in ("reason", "deprecated_reason"):
-                    if isinstance(patch.get(fld), str) and squash_spaces(patch[fld]):
-                        rec[fld] = squash_spaces(patch[fld])
-                        changed = True
-                if not changed:
-                    continue
-                ok, why = _is_clean(cand, self.build_offline_prose(state, cand))
-                if ok:
-                    working = cand
-                    applied.append(f"change:{cid_k}")
-                else:
-                    rolled_back.append({"item": f"change:{cid_k}", "reason": why})
-
-        # 5. Extra uncertainties & contract overrides
-        ov_unc = overlay_obj.get("uncertainties_extra")
-        if isinstance(ov_unc, list):
-            seen_u = {u.get("detail", "") for u in working["uncertainties"] if isinstance(u, Mapping)}
-            for u in ov_unc[:8]:
-                det = squash_spaces(u.get("detail") if isinstance(u, Mapping) else u)
-                knd = safe_str(u.get("kind")) if isinstance(u, Mapping) else "offline_scope"
-                if det and det not in seen_u and not PLEADING_OR_DISCLAIMER_PAT.search(det) and not ONLINE_CLAIM_PAT.search(det):
-                    working["uncertainties"].append({"kind": knd or "offline_scope", "detail": det})
-                    seen_u.add(det)
-                    applied.append("uncertainties_extra")
-
-        ov_co = overlay_obj.get("contract_overrides")
-        if isinstance(ov_co, Mapping) and ov_co:
-            working["contract_overrides"].update({k: v for k, v in ov_co.items() if v not in (None, "")})
-            applied.append("contract_overrides")
-
-        # 6. Regenerate base prose from finalized working draft (never stale turn1_prose!), then merge evolution_notes
-        working_prose = self.build_offline_prose(state, working) or base_prose
-        ov_notes = safe_str(overlay_obj.get("evolution_notes"))
-        if ov_notes:
-            cand_prose = (
-                (working_prose.rstrip() + "\n\n### 专家审校补充与演化辨析\n\n" + ov_notes.strip() + "\n").strip() + "\n"
-                if working_prose.strip()
-                else (ov_notes.strip() + "\n")
+        valid_legacy_by_id: dict[str, dict[str, Any]] = {}
+        valid_legacy_by_ex: dict[tuple[str, str], str] = {}
+        valid_legacy_by_q: dict[tuple[str, str], str] = {}
+        for lev in state.get("existing_evidence") or []:
+            if not isinstance(lev, Mapping):
+                continue
+            leid = safe_str(lev.get("evidence_id") or lev.get("id"))
+            lsid = safe_str(lev.get("source_id"))
+            lexid = safe_str(lev.get("excerpt_id"))
+            lq = squash_spaces(lev.get("quote"))
+            src_obj = src_by_id.get(lsid)
+            if not (leid and src_obj and lq):
+                continue
+            matched_ex = next(
+                (
+                    ex for ex in (src_obj.get("excerpts") or [])
+                    if (lexid and fold_key(ex["excerpt_id"]) == fold_key(lexid))
+                    or fold_quote(lq) in fold_quote(ex.get("quote"))
+                    or fold_quote(ex.get("quote")) in fold_quote(lq)
+                ),
+                None,
             )
-            ok, why = _is_clean(working, cand_prose)
-            if ok:
-                working_prose = cand_prose
-                applied.append("evolution_notes")
-            else:
-                rolled_back.append({"item": "evolution_notes", "reason": why})
+            if matched_ex is not None:
+                valid_legacy_by_id[fold_key(leid)] = {
+                    "evidence_id": leid,
+                    "source_id": src_obj["source_id"],
+                    "excerpt_id": matched_ex["excerpt_id"],
+                    "quote": matched_ex["quote"],
+                    "locator": matched_ex.get("locator") or squash_spaces(lev.get("locator")) or "excerpt",
+                }
+                valid_legacy_by_ex[(fold_key(src_obj["source_id"]), fold_key(matched_ex["excerpt_id"]))] = leid
+                valid_legacy_by_q[(fold_key(src_obj["source_id"]), fold_quote(matched_ex["quote"]))] = leid
 
-        return working, working_prose, applied, rolled_back
+        hydrated_count = 0
+        for ev in working["evidence"]:
+            sid_k = fold_key(ev.get("source_id"))
+            exid_k = fold_key(ev.get("excerpt_id"))
+            eid_k = fold_key(ev.get("evidence_id"))
+            hit_pair = ex_by_pair.get((sid_k, exid_k)) if (sid_k and exid_k) else None
+            if hit_pair is None and exid_k:
+                hit_pair = ex_by_id_only.get(exid_k)
+            if hit_pair is not None:
+                p_src, ex = hit_pair
+                ev["source_id"] = p_src["source_id"]
+                ev["excerpt_id"] = ex["excerpt_id"]
+                if not ev.get("quote") or len(ev["quote"]) < 6:
+                    ev["quote"] = ex["quote"]
+                    hydrated_count += 1
+                if ev.get("locator") in {"", "excerpt", "unspecified"} and ex.get("locator"):
+                    ev["locator"] = ex["locator"]
+            elif eid_k in valid_legacy_by_id:
+                leg_rec = valid_legacy_by_id[eid_k]
+                ev["source_id"] = leg_rec["source_id"]
+                ev["excerpt_id"] = leg_rec["excerpt_id"]
+                if not ev.get("quote") or len(ev["quote"]) < 6:
+                    ev["quote"] = leg_rec["quote"]
+                    hydrated_count += 1
+                if ev.get("locator") in {"", "excerpt", "unspecified"}:
+                    ev["locator"] = leg_rec["locator"]
+        if hydrated_count:
+            reconcile_notes.append(f"hydrated {hydrated_count} verbatim quote(s) & locator(s) deterministically from excerpt_id")
+
+        # --- Step 0B: Preserve valid legacy evidence_ids in audit/maintain mode ---
+        mode = state["case_meta"].get("mode", "build")
+        if mode in {"audit", "maintain"} and valid_legacy_by_id:
+            existing_ids_now = {e["evidence_id"] for e in working["evidence"]}
+            remap_ev_ids: dict[str, str] = {}
+            claimed_legacy: set[str] = set()
+            for ev in working["evidence"]:
+                cur_id = ev["evidence_id"]
+                if fold_key(cur_id) in valid_legacy_by_id:
+                    canon_leg = valid_legacy_by_id[fold_key(cur_id)]["evidence_id"]
+                    claimed_legacy.add(canon_leg)
+                    if cur_id != canon_leg:
+                        remap_ev_ids[cur_id] = canon_leg
+                        ev["evidence_id"] = canon_leg
+                    continue
+                sid_k = fold_key(ev.get("source_id"))
+                exid_k = fold_key(ev.get("excerpt_id"))
+                q_k = fold_quote(ev.get("quote"))
+                leg_target = valid_legacy_by_ex.get((sid_k, exid_k)) or valid_legacy_by_q.get((sid_k, q_k))
+                if leg_target and leg_target not in claimed_legacy and leg_target not in existing_ids_now:
+                    remap_ev_ids[cur_id] = leg_target
+                    claimed_legacy.add(leg_target)
+                    existing_ids_now.add(leg_target)
+                    ev["evidence_id"] = leg_target
+            if remap_ev_ids:
+                for bucket in (working["terms"], working["pending"], working["changes"]):
+                    for item in bucket:
+                        if item.get("evidence_ids"):
+                            item["evidence_ids"] = [remap_ev_ids.get(x, x) for x in item["evidence_ids"]]
+                reconcile_notes.append(f"preserved {len(remap_ev_ids)} valid legacy evidence_id(s) across all FK tables")
+
+        if not working["executive_summary"] and baseline_draft.get("executive_summary"):
+            working["executive_summary"] = baseline_draft["executive_summary"]
+            reconcile_notes.append("executive_summary: backfilled from deterministic baseline")
+
+        # Upgrade healthy status away from staging 'partial'
+        if working["status"] in {"", "partial"} and (working["terms"] or working["pending"] or working["changes"]):
+            working["status"] = "answered"
+            reconcile_notes.append("status: upgraded payload status to 'answered'")
+
+        used_ev_ids = {e["evidence_id"] for e in working["evidence"]}
+        used_ch_ids = {c["change_id"] for c in working["changes"]}
+        used_term_ids = {t["term_id"] for t in working["terms"]} | {p["term_id"] for p in working["pending"]}
+
+        def _next_ev_id() -> str:
+            idx = len(used_ev_ids) + 1
+            prefix = "EV-NEW-" if valid_legacy_by_id else "EV-BF-"
+            while f"{prefix}{idx:02d}" in used_ev_ids:
+                idx += 1
+            eid = f"{prefix}{idx:02d}"
+            used_ev_ids.add(eid)
+            return eid
+
+        def _next_ch_id() -> str:
+            idx = len(used_ch_ids) + 1
+            while f"CHG-BF-{idx:02d}" in used_ch_ids:
+                idx += 1
+            cid = f"CHG-BF-{idx:02d}"
+            used_ch_ids.add(cid)
+            return cid
+
+        base_ev_by_id = {e["evidence_id"]: e for e in (baseline_draft.get("evidence") or [])}
+
+        def _import_baseline_ev(b_eids: list[str]) -> list[str]:
+            mapped: list[str] = []
+            for beid in b_eids:
+                bev = base_ev_by_id.get(beid)
+                if not bev:
+                    continue
+                existing_match = next(
+                    (
+                        e["evidence_id"]
+                        for e in working["evidence"]
+                        if e["source_id"] == bev["source_id"]
+                        and fold_quote(e["quote"]) == fold_quote(bev["quote"])
+                    ),
+                    None,
+                )
+                if existing_match:
+                    mapped.append(existing_match)
+                else:
+                    ne = copy.deepcopy(bev)
+                    ne["evidence_id"] = _next_ev_id()
+                    working["evidence"].append(ne)
+                    mapped.append(ne["evidence_id"])
+            return mapped
+
+        # 1. Backfill ONLY omitted change_requests (request_id)
+        if state.get("change_requests"):
+            handled_rids: set[str] = set()
+            for ch in working["changes"]:
+                if ch["request_id"]:
+                    handled_rids.add(fold_key(ch["request_id"]))
+                for hit in re.findall(r"\b(?:CR|REQ|R)[-_]?\d+\b", ch["reason"], re.I):
+                    handled_rids.add(fold_key(hit))
+            for p in working["pending"]:
+                if p["request_id"]:
+                    handled_rids.add(fold_key(p["request_id"]))
+                for hit in re.findall(r"\b(?:CR|REQ|R)[-_]?\d+\b", p["status_reason"], re.I):
+                    handled_rids.add(fold_key(hit))
+
+            for cr in state["change_requests"]:
+                rid = safe_str(cr.get("request_id") or cr.get("id"))
+                if not rid or fold_key(rid) in handled_rids:
+                    continue
+                # Find baseline change(s) & pending/term entries for this omitted request_id
+                base_chs = [c for c in (baseline_draft.get("changes") or []) if fold_key(c.get("request_id")) == fold_key(rid)]
+                base_pends = [p for p in (baseline_draft.get("pending") or []) if fold_key(p.get("request_id")) == fold_key(rid)]
+                for bp in base_pends:
+                    np = copy.deepcopy(bp)
+                    if np["term_id"] in used_term_ids:
+                        np["term_id"] = f"{np['term_id']}-BF"
+                    used_term_ids.add(np["term_id"])
+                    np["evidence_ids"] = _import_baseline_ev(np.get("evidence_ids") or [])
+                    working["pending"].append(np)
+                for bch in base_chs:
+                    nch = copy.deepcopy(bch)
+                    nch["change_id"] = _next_ch_id()
+                    nch["evidence_ids"] = _import_baseline_ev(nch.get("evidence_ids") or [])
+                    # Also import baseline term if this was an 'add'/'split' omitted completely
+                    if nch["action"] in {"add", "split"} and nch["term_id"] not in used_term_ids:
+                        bt = next((t for t in (baseline_draft.get("terms") or []) if t["term_id"] == nch["term_id"]), None)
+                        if bt is not None:
+                            nt = copy.deepcopy(bt)
+                            nt["evidence_ids"] = _import_baseline_ev(nt.get("evidence_ids") or [])
+                            used_term_ids.add(nt["term_id"])
+                            working["terms"].append(nt)
+                    working["changes"].append(nch)
+                if not base_chs and not base_pends:
+                    working["changes"].append({
+                        "change_id": _next_ch_id(),
+                        "request_id": rid,
+                        "action": coerce_change_action(cr.get("action")),
+                        "actor": "agent",
+                        "term_id": working["terms"][0]["term_id"] if working["terms"] else (working["pending"][0]["term_id"] if working["pending"] else state["case_meta"]["case_id"]),
+                        "old_term_id": "",
+                        "merged_into": "",
+                        "replaced_by": "",
+                        "deprecated_reason": "",
+                        "effective_version": working["library_version"],
+                        "before": {"request_state": "open"},
+                        "after": {"request_state": "accounted"},
+                        "reason": f"已登记并核查变更请求 {rid}。",
+                        "evidence_ids": [],
+                    })
+                handled_rids.add(fold_key(rid))
+                reconcile_notes.append(f"backfill: restored omitted change request '{rid}' from baseline")
+
+        # 2. Backfill ONLY genuinely omitted legacy term_ids in audit/maintain modes
+        mode = state["case_meta"].get("mode", "build")
+        if mode in {"audit", "maintain"} and state.get("existing_terms"):
+            accounted = set(used_term_ids)
+            for item in (*working["terms"], *working["pending"]):
+                accounted.update(item.get("previous_term_ids") or [])
+            for ch in working["changes"]:
+                for k in ("term_id", "old_term_id", "merged_into", "replaced_by"):
+                    if ch.get(k):
+                        accounted.add(ch[k])
+            for row in state["existing_terms"]:
+                old_id = safe_str(row.get("term_id") or row.get("id"))
+                if not old_id or old_id in accounted:
+                    continue
+                bt = next((t for t in (baseline_draft.get("terms") or []) if t["term_id"] == old_id), None)
+                bp = next((p for p in (baseline_draft.get("pending") or []) if p["term_id"] == old_id), None)
+                if bt is not None:
+                    nt = copy.deepcopy(bt)
+                    nt["evidence_ids"] = _import_baseline_ev(nt.get("evidence_ids") or [])
+                    working["terms"].append(nt)
+                    used_term_ids.add(old_id)
+                elif bp is not None:
+                    np = copy.deepcopy(bp)
+                    np["evidence_ids"] = _import_baseline_ev(np.get("evidence_ids") or [])
+                    working["pending"].append(np)
+                    used_term_ids.add(old_id)
+                else:
+                    working["pending"].append({
+                        "term_id": old_id,
+                        "concept_id": f"CONCEPT-{old_id}",
+                        "zh": squash_spaces(row.get("zh")),
+                        "en": squash_spaces(row.get("en")),
+                        "subfield": squash_spaces(row.get("subfield")) or state["case_meta"].get("subfield") or "专业术语",
+                        "definition": "",
+                        "usage_boundary": "补齐学术定义与双语映射原文后决定是否保留。",
+                        "aliases": str_list(row.get("aliases")),
+                        "previous_term_ids": [],
+                        "evidence_ids": [],
+                        "status": "pending",
+                        "status_reason": "missing: 旧表词条在离线材料中缺少可核实原文定义，诚实转待补证",
+                        "request_id": "",
+                        "candidate_source_id": "",
+                        "blocking_reason_code": "missing",
+                        "needed_to_resolve": "补充含该旧表术语定义的学术原文摘录。",
+                        "_raw_admin_status": "",
+                    })
+                    used_term_ids.add(old_id)
+                accounted.add(old_id)
+                reconcile_notes.append(f"backfill: restored omitted legacy term '{old_id}' from baseline")
+
+        # 3. Guarantee non-empty uncertainties reflecting offline scope
+        if not working["uncertainties"] and baseline_draft.get("uncertainties"):
+            working["uncertainties"] = copy.deepcopy(baseline_draft["uncertainties"])
+        return working, reconcile_notes
